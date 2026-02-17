@@ -1,6 +1,6 @@
 module github.com/handgemacht-ai/scenarigo
 
-go 1.25.6
+go 1.22.0
 
 require (
 	github.com/google/uuid v1.6.0
