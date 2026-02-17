@@ -5,6 +5,7 @@ package fixturegen
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 
@@ -12,7 +13,7 @@ import (
 )
 
 // Fixture holds parsed JSON definitions and Go-side additions (dynamics, create funcs).
-// Call Build to register prototypes, then use Scenario to retrieve named scenarios.
+// Call Build or BuildAll to register prototypes, then use Scenario to retrieve named scenarios.
 type Fixture struct {
 	reg     *scenarigo.Registry
 	schema  fixtureSchema
@@ -22,23 +23,48 @@ type Fixture struct {
 	scenMap map[string]*scenarigo.Scenario
 }
 
-// Load parses inline JSON and returns a Fixture. If no $dynamic placeholders
-// exist, prototypes are registered immediately (auto-build).
-func Load(t testing.TB, reg *scenarigo.Registry, jsonStr string) *Fixture {
-	t.Helper()
-	var schema fixtureSchema
-	if err := json.Unmarshal([]byte(jsonStr), &schema); err != nil {
-		t.Fatalf("fixturegen: invalid JSON: %v", err)
-	}
-	f := &Fixture{
+func newFixture(reg *scenarigo.Registry, schema fixtureSchema) *Fixture {
+	return &Fixture{
 		reg:     reg,
 		schema:  schema,
 		dynMap:  make(map[scenarigo.PrototypeRef]map[string]scenarigo.DynamicValue),
 		cfMap:   make(map[scenarigo.PrototypeRef]scenarigo.CreateFunc),
 		scenMap: make(map[string]*scenarigo.Scenario),
 	}
+}
+
+// Parse parses inline JSON and returns a Fixture. If no $dynamic placeholders
+// exist, prototypes are registered immediately (auto-build).
+func Parse(reg *scenarigo.Registry, jsonStr string) (*Fixture, error) {
+	var schema fixtureSchema
+	if err := json.Unmarshal([]byte(jsonStr), &schema); err != nil {
+		return nil, fmt.Errorf("fixturegen: invalid JSON: %w", err)
+	}
+	f := newFixture(reg, schema)
 	if !f.hasDynamicPlaceholders() {
-		f.Build(t)
+		if err := f.BuildAll(); err != nil {
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+// ParseFile reads a JSON file and delegates to Parse.
+func ParseFile(reg *scenarigo.Registry, path string) (*Fixture, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("fixturegen: reading %s: %w", path, err)
+	}
+	return Parse(reg, string(data))
+}
+
+// Load parses inline JSON and returns a Fixture. If no $dynamic placeholders
+// exist, prototypes are registered immediately (auto-build).
+func Load(t testing.TB, reg *scenarigo.Registry, jsonStr string) *Fixture {
+	t.Helper()
+	f, err := Parse(reg, jsonStr)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
 	return f
 }
@@ -46,11 +72,11 @@ func Load(t testing.TB, reg *scenarigo.Registry, jsonStr string) *Fixture {
 // LoadFile reads a JSON file and delegates to Load.
 func LoadFile(t testing.TB, reg *scenarigo.Registry, path string) *Fixture {
 	t.Helper()
-	data, err := os.ReadFile(path)
+	f, err := ParseFile(reg, path)
 	if err != nil {
-		t.Fatalf("fixturegen: reading %s: %v", path, err)
+		t.Fatalf("%v", err)
 	}
-	return Load(t, reg, string(data))
+	return f
 }
 
 // Ref parses a "type:name" key into a PrototypeRef.
@@ -81,24 +107,23 @@ func (f *Fixture) AddCreateFunc(ref scenarigo.PrototypeRef, fn scenarigo.CreateF
 	f.cfMap[ref] = fn
 }
 
-// Build registers all prototypes and builds all scenarios. It is idempotent.
-func (f *Fixture) Build(t testing.TB) {
-	t.Helper()
+// BuildAll registers all prototypes and builds all scenarios. It is idempotent.
+func (f *Fixture) BuildAll() error {
 	if f.built {
-		return
+		return nil
 	}
 	f.built = true
 
-	// Register prototypes
+	// Register prototypes.
 	for key, ps := range f.schema.Prototypes {
 		ref, err := parseRef(key)
 		if err != nil {
-			t.Fatalf("fixturegen: %v", err)
+			return fmt.Errorf("fixturegen: %w", err)
 		}
 
 		var opts []scenarigo.PrototypeOption
 
-		// Static attrs (skip $dynamic placeholders)
+		// Static attrs (skip $dynamic placeholders).
 		for attr, val := range ps.Attrs {
 			if s, ok := val.(string); ok && s == dynamicPlaceholder {
 				continue
@@ -106,7 +131,7 @@ func (f *Fixture) Build(t testing.TB) {
 			opts = append(opts, scenarigo.WithAttr(attr, val))
 		}
 
-		// Dep refs
+		// Dep refs.
 		for attr, refStr := range ps.DepRefs {
 			depKey := refStr
 			if len(depKey) > len(refPrefix) && depKey[:len(refPrefix)] == refPrefix {
@@ -114,68 +139,82 @@ func (f *Fixture) Build(t testing.TB) {
 			}
 			depRef, err := parseRef(depKey)
 			if err != nil {
-				t.Fatalf("fixturegen: dep_ref %q: %v", refStr, err)
+				return fmt.Errorf("fixturegen: dep_ref %q: %w", refStr, err)
 			}
 			opts = append(opts, scenarigo.WithDepRef(attr, depRef))
 		}
 
-		// Dynamic values
+		// Dynamic values.
 		if dyns, ok := f.dynMap[ref]; ok {
 			for attr, fn := range dyns {
 				opts = append(opts, scenarigo.WithDynamic(attr, fn))
 			}
 		}
 
-		// Create func
+		// Create func.
 		if cf, ok := f.cfMap[ref]; ok {
 			opts = append(opts, scenarigo.WithCreateFunc(cf))
 		}
 
 		p := scenarigo.NewPrototype(ref, opts...)
 		if err := f.reg.Register(p); err != nil {
-			t.Fatalf("fixturegen: registering %s: %v", key, err)
+			return fmt.Errorf("fixturegen: registering %s: %w", key, err)
 		}
 	}
 
-	// Build scenarios in dependency order (extends references)
+	// Build scenarios in dependency order (extends references).
 	for name, ss := range f.schema.Scenarios {
-		f.buildScenario(t, name, ss)
+		if _, err := f.buildScenarioErr(name, ss); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Build registers all prototypes and builds all scenarios. It is idempotent.
+func (f *Fixture) Build(t testing.TB) {
+	t.Helper()
+	if err := f.BuildAll(); err != nil {
+		t.Fatalf("%v", err)
 	}
 }
 
-func (f *Fixture) buildScenario(t testing.TB, name string, ss scenarioSchema) *scenarigo.Scenario {
-	t.Helper()
+func (f *Fixture) buildScenarioErr(name string, ss scenarioSchema) (*scenarigo.Scenario, error) {
 	if s, ok := f.scenMap[name]; ok {
-		return s
+		return s, nil
 	}
 
 	var opts []scenarigo.ScenarioOption
 
-	// Resolve parent scenarios
+	// Resolve parent scenarios.
 	for _, parentName := range ss.Extends {
 		parentSchema, ok := f.schema.Scenarios[parentName]
 		if !ok {
-			t.Fatalf("fixturegen: scenario %q extends unknown scenario %q", name, parentName)
+			return nil, fmt.Errorf("fixturegen: scenario %q extends unknown scenario %q", name, parentName)
 		}
-		parent := f.buildScenario(t, parentName, parentSchema)
+		parent, err := f.buildScenarioErr(parentName, parentSchema)
+		if err != nil {
+			return nil, err
+		}
 		opts = append(opts, scenarigo.ExtendsScenario(parent))
 	}
 
-	// Add overrides
+	// Add overrides.
 	for refKey, attrs := range ss.Overrides {
 		ref, err := parseRef(refKey)
 		if err != nil {
-			t.Fatalf("fixturegen: scenario %q override: %v", name, err)
+			return nil, fmt.Errorf("fixturegen: scenario %q override: %w", name, err)
 		}
 		opts = append(opts, scenarigo.WithPrototypeOverride(ref, attrs))
 	}
 
 	s, err := scenarigo.NewScenario(name, opts...)
 	if err != nil {
-		t.Fatalf("fixturegen: creating scenario %q: %v", name, err)
+		return nil, fmt.Errorf("fixturegen: creating scenario %q: %w", name, err)
 	}
 	f.scenMap[name] = s
-	return s
+	return s, nil
 }
 
 // Scenario returns a named scenario. Panics if not found or not built.

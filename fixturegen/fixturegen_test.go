@@ -207,6 +207,107 @@ func TestBuildIdempotent(t *testing.T) {
 	fix.Build(t) // should be no-op
 }
 
+func TestParseInlineJSON(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t)
+
+	fix, err := fixturegen.Parse(reg, `{
+		"prototypes": {
+			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	ref := fix.Ref("users:default")
+	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
+}
+
+func TestParseInvalidJSON(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t)
+
+	_, err := fixturegen.Parse(reg, `{invalid`)
+	if err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+}
+
+func TestParseWithDynamicAndBuildAll(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t)
+
+	fix, err := fixturegen.Parse(reg, `{
+		"prototypes": {
+			"users:default": { "attrs": {"name": "$dynamic"} }
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	fix.AddDynamic(fix.Ref("users:default"), "name", func(vc scenarigo.ValueContext) any {
+		return fmt.Sprintf("user-%d", vc.SeqIndex)
+	})
+	if err := fix.BuildAll(); err != nil {
+		t.Fatalf("BuildAll failed: %v", err)
+	}
+
+	ref := fix.Ref("users:default")
+	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	scenarigotest.AssertAttr(t, results, ref, "name", "user-0")
+}
+
+func TestParseWithScenarios(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t)
+
+	fix, err := fixturegen.Parse(reg, `{
+		"prototypes": {
+			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
+		},
+		"scenarios": {
+			"admin": { "overrides": {"users:default": {"role": "admin"}} }
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	ref := scenarigo.Ref("users", "default")
+	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
+	scenarigotest.AssertAttr(t, results, ref, "role", "admin")
+}
+
+func TestParseFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixtures.json")
+	data := `{
+		"prototypes": {
+			"users:default": { "attrs": {"name": "FromFile"} }
+		}
+	}`
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := scenarigotest.NewMemoryRegistry(t)
+	fix, err := fixturegen.ParseFile(reg, path)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+
+	ref := fix.Ref("users:default")
+	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	scenarigotest.AssertAttr(t, results, ref, "name", "FromFile")
+}
+
+func TestParseFileMissing(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t)
+	_, err := fixturegen.ParseFile(reg, "/nonexistent/fixtures.json")
+	if err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
 func TestFullExample(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
 
