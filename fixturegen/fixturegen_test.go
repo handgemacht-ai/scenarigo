@@ -14,42 +14,42 @@ import (
 
 func TestLoadInlineJSON(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
-	_ = fixturegen.Load(t, reg, `{
+	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
 		}
 	}`)
 
-	results := scenarigotest.RunRefs(t, context.Background(), reg, scenarigo.Ref("users", "default"))
-	scenarigotest.AssertAttr(t, results, scenarigo.Ref("users", "default"), "name", "Alice")
-	scenarigotest.AssertAttr(t, results, scenarigo.Ref("users", "default"), "role", "viewer")
+	ref := fix.Ref("users:default")
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
+	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
+	scenarigotest.AssertAttr(t, results, ref, "role", "viewer")
 }
 
 func TestLoadWithDepRefs(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
-	_ = fixturegen.Load(t, reg, `{
+	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default":  { "attrs": {"name": "Alice"} },
-			"blogs:default":  { "attrs": {"title": "My Blog"}, "dep_refs": {"owner_id": "$ref:users:default"} }
+			"blogs:default":  { "attrs": {"title": "My Blog", "owner_id": "$ref:users:default"} }
 		}
 	}`)
 
-	results := scenarigotest.RunRefs(t, context.Background(), reg, scenarigo.Ref("blogs", "default"))
-	scenarigotest.AssertCreated(t, results, scenarigo.Ref("users", "default"))
-	scenarigotest.AssertCreated(t, results, scenarigo.Ref("blogs", "default"))
+	blog := fix.Instance("blogs:default")
+	results := scenarigotest.Run(t, context.Background(), reg, blog)
 
-	blogRecord := results[scenarigo.Ref("blogs", "default")]
-	userRecord := results[scenarigo.Ref("users", "default")]
-	if blogRecord["owner_id"] != userRecord["id"] {
-		t.Fatalf("expected blog.owner_id=%v, got %v", userRecord["id"], blogRecord["owner_id"])
+	userRef := fix.Ref("users:default")
+	blogRef := fix.Ref("blogs:default")
+	scenarigotest.AssertCreated(t, results, userRef)
+	scenarigotest.AssertCreated(t, results, blogRef)
+
+	if results[blogRef]["owner_id"] != results[userRef]["id"] {
+		t.Fatalf("expected blog.owner_id=%v, got %v", results[userRef]["id"], results[blogRef]["owner_id"])
 	}
 }
 
 func TestLoadWithDynamic(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice", "email": "$dynamic"} }
@@ -62,53 +62,15 @@ func TestLoadWithDynamic(t *testing.T) {
 	})
 	fix.Build(t)
 
-	r1 := scenarigotest.RunRefs(t, context.Background(), reg, ref)
-	r2 := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	inst := fix.Instance("users:default")
+	r1 := scenarigotest.Run(t, context.Background(), reg, inst)
+	r2 := scenarigotest.Run(t, context.Background(), reg, inst)
 
 	e1 := r1[ref]["email"].(string)
 	e2 := r2[ref]["email"].(string)
 	if e1 == e2 {
 		t.Fatalf("expected different emails, both got %s", e1)
 	}
-}
-
-func TestLoadWithScenarios(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
-		},
-		"scenarios": {
-			"base":  { "overrides": {"users:default": {"role": "editor"}} },
-			"admin": { "extends": ["base"], "overrides": {"users:default": {"role": "admin"}} }
-		}
-	}`)
-
-	ref := scenarigo.Ref("users", "default")
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
-	scenarigotest.AssertAttr(t, results, ref, "role", "admin")
-}
-
-func TestLoadWithScenarioInheritance(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Alice", "role": "viewer", "active": true} }
-		},
-		"scenarios": {
-			"base":  { "overrides": {"users:default": {"active": false}} },
-			"admin": { "extends": ["base"], "overrides": {"users:default": {"role": "admin"}} }
-		}
-	}`)
-
-	ref := scenarigo.Ref("users", "default")
-
-	// admin inherits active=false from base, sets role=admin
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
-	scenarigotest.AssertAttr(t, results, ref, "role", "admin")
-	scenarigotest.AssertAttr(t, results, ref, "active", false)
 }
 
 func TestLoadFile(t *testing.T) {
@@ -124,17 +86,16 @@ func TestLoadFile(t *testing.T) {
 	}
 
 	reg := scenarigotest.NewMemoryRegistry(t)
-	_ = fixturegen.LoadFile(t, reg, path)
+	fix := fixturegen.LoadFile(t, reg, path)
 
-	ref := scenarigo.Ref("users", "default")
-	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	ref := fix.Ref("users:default")
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
 	scenarigotest.AssertAttr(t, results, ref, "name", "FromFile")
 }
 
 func TestAddCreateFunc(t *testing.T) {
-	reg := scenarigo.NewRegistry() // no store!
+	reg := scenarigo.NewRegistry()
 
-	// Use $dynamic to prevent auto-build so we can call AddCreateFunc
 	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice", "tag": "$dynamic"} }
@@ -145,13 +106,13 @@ func TestAddCreateFunc(t *testing.T) {
 	fix.AddDynamic(ref, "tag", func(vc scenarigo.ValueContext) any {
 		return "computed"
 	})
-	fix.AddCreateFunc(ref, func(ctx context.Context, typeName string, attrs map[string]any) (map[string]any, error) {
+	fix.AddCreateFunc("users", func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
 		attrs["id"] = "custom-id"
 		return attrs, nil
 	})
 	fix.Build(t)
 
-	results, err := reg.Run(context.Background(), []scenarigo.PrototypeRef{ref})
+	results, err := reg.Run(context.Background(), fix.Instance("users:default"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -177,23 +138,19 @@ func TestRef(t *testing.T) {
 
 func TestAutoBuildWithoutDynamic(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
-	// No $dynamic, should auto-build
 	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice"} }
 		}
 	}`)
 
-	// Should be able to run immediately without explicit Build
 	ref := fix.Ref("users:default")
-	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
 	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
 }
 
 func TestBuildIdempotent(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice", "email": "$dynamic"} }
@@ -209,7 +166,6 @@ func TestBuildIdempotent(t *testing.T) {
 
 func TestParseInlineJSON(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	fix, err := fixturegen.Parse(reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
@@ -220,13 +176,12 @@ func TestParseInlineJSON(t *testing.T) {
 	}
 
 	ref := fix.Ref("users:default")
-	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
 	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
 }
 
 func TestParseInvalidJSON(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	_, err := fixturegen.Parse(reg, `{invalid`)
 	if err == nil {
 		t.Fatal("expected error for invalid JSON")
@@ -235,7 +190,6 @@ func TestParseInvalidJSON(t *testing.T) {
 
 func TestParseWithDynamicAndBuildAll(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	fix, err := fixturegen.Parse(reg, `{
 		"prototypes": {
 			"users:default": { "attrs": {"name": "$dynamic"} }
@@ -253,28 +207,8 @@ func TestParseWithDynamicAndBuildAll(t *testing.T) {
 	}
 
 	ref := fix.Ref("users:default")
-	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
 	scenarigotest.AssertAttr(t, results, ref, "name", "user-0")
-}
-
-func TestParseWithScenarios(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix, err := fixturegen.Parse(reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Alice", "role": "viewer"} }
-		},
-		"scenarios": {
-			"admin": { "overrides": {"users:default": {"role": "admin"}} }
-		}
-	}`)
-	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
-	}
-
-	ref := scenarigo.Ref("users", "default")
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
-	scenarigotest.AssertAttr(t, results, ref, "role", "admin")
 }
 
 func TestParseFile(t *testing.T) {
@@ -296,7 +230,7 @@ func TestParseFile(t *testing.T) {
 	}
 
 	ref := fix.Ref("users:default")
-	results := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	results := scenarigotest.Run(t, context.Background(), reg, fix.Instance("users:default"))
 	scenarigotest.AssertAttr(t, results, ref, "name", "FromFile")
 }
 
@@ -310,16 +244,11 @@ func TestParseFileMissing(t *testing.T) {
 
 func TestFullExample(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t)
-
 	fix := fixturegen.Load(t, reg, `{
 		"prototypes": {
 			"users:default":  { "attrs": {"name": "Alice", "role": "viewer", "email": "$dynamic"} },
-			"blogs:default":  { "attrs": {"title": "My Blog"}, "dep_refs": {"owner_id": "$ref:users:default"} },
-			"posts:default":  { "attrs": {"title": "First Post"}, "dep_refs": {"blog_id": "$ref:blogs:default"} }
-		},
-		"scenarios": {
-			"base":  { "overrides": {"posts:default": {"title": "Public Post"}} },
-			"admin": { "extends": ["base"], "overrides": {"users:default": {"role": "admin"}} }
+			"blogs:default":  { "attrs": {"title": "My Blog", "owner_id": "$ref:users:default"} },
+			"posts:default":  { "attrs": {"title": "First Post", "blog_id": "$ref:blogs:default"} }
 		}
 	}`)
 
@@ -328,20 +257,18 @@ func TestFullExample(t *testing.T) {
 	})
 	fix.Build(t)
 
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
+	userRef := fix.Ref("users:default")
+	blogRef := fix.Ref("blogs:default")
+	postRef := fix.Ref("posts:default")
 
-	userRef := scenarigo.Ref("users", "default")
-	blogRef := scenarigo.Ref("blogs", "default")
-	postRef := scenarigo.Ref("posts", "default")
+	results := scenarigotest.Run(t, context.Background(), reg,
+		fix.Instance("posts:default"),
+	)
 
 	scenarigotest.AssertCreated(t, results, userRef)
 	scenarigotest.AssertCreated(t, results, blogRef)
 	scenarigotest.AssertCreated(t, results, postRef)
 
-	scenarigotest.AssertAttr(t, results, userRef, "role", "admin")
-	scenarigotest.AssertAttr(t, results, postRef, "title", "Public Post")
-
-	// blog should reference user
 	if results[blogRef]["owner_id"] != results[userRef]["id"] {
 		t.Fatal("blog.owner_id should reference user.id")
 	}

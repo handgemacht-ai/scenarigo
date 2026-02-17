@@ -1,82 +1,174 @@
 # scenarigo Usage Rules
 
-Deterministic, composable test fixtures for Go. Define prototypes as JSON, resolve dependencies automatically, create records in topological order.
+Deterministic, composable test fixtures for Go. Define types and instances as Go code, resolve dependencies automatically via `Dep()` markers, create records in topological order.
 
 ## Import
 
 ```go
 import (
     "github.com/handgemacht-ai/scenarigo"
-    "github.com/handgemacht-ai/scenarigo/fixturegen"
-    "github.com/handgemacht-ai/scenarigo/scenarigotest" // test helpers
+    "github.com/handgemacht-ai/scenarigo/fixturegen"    // optional: JSON-driven fixtures
+    "github.com/handgemacht-ai/scenarigo/scenarigotest"  // test helpers
 )
 ```
 
-## JSON Schema
+## Core API: Type → Instance → Run
+
+```go
+// Define types and instances (typically in a fixture.go file)
+var UserType = scenarigo.NewType("users")
+
+var Alice = UserType.Define("alice", scenarigo.Attrs{
+    "first_name": "Alice",
+    "last_name":  "Smith",
+    "email":      "alice@test.com",
+})
+
+var Bob = UserType.Define("bob", scenarigo.Attrs{
+    "first_name": "Bob",
+    "org_id":     scenarigo.Dep(org.Default),  // dependency on another instance
+})
+```
+
+### Registry Setup
+
+```go
+// With a real CreateFunc (production-like)
+reg := scenarigo.NewRegistry(
+    user.UserType.WithCreate(user.Create(pool)),
+    org.OrgType.WithCreate(org.Create(pool)),
+)
+
+// With in-memory CreateFunc (unit tests)
+reg := scenarigo.NewRegistry(
+    user.UserType.WithMemory(),
+    org.OrgType.WithMemory(),
+)
+
+// Test helper (adds logger, sequences, default memory CreateFunc)
+reg := scenarigotest.NewMemoryRegistry(t,
+    user.UserType.WithMemory(),
+    org.OrgType.WithMemory(),
+)
+```
+
+### Running
+
+```go
+// Pass instances and entries directly to Run
+results, err := reg.Run(ctx,
+    user.Alice.With("role", "admin"),   // Entry with overrides
+    user.Bob,                            // *Instance (no overrides)
+    course.Math,                         // *Instance (no overrides)
+)
+
+// Access results
+alice := results.Get(user.Alice)         // map[string]any
+aliceID := results[user.Alice.Ref()]["id"]
+```
+
+## Dependencies via Dep()
+
+```go
+var Math = CourseType.Define("math", scenarigo.Attrs{
+    "title":          "Math 101",
+    "institution_id": scenarigo.Dep(org.Default),             // resolves to org.Default's "id"
+    "created_by_id":  scenarigo.DepField(user.Alice, "id"),   // explicit field
+})
+```
+
+`Dep(instance)` resolves to the dependency's `"id"` field. `DepField(instance, "field")` resolves a specific field. The executor automatically adds DAG edges and resolves values after creation.
+
+## CreateFunc
+
+Consumers own the SQL. CreateFunc is registered per-type:
+
+```go
+func Create(pool *pgxpool.Pool) scenarigo.CreateFunc {
+    return func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+        var rec Record
+        err := pool.QueryRow(ctx, "INSERT INTO users (...) VALUES (...) RETURNING *", ...).Scan(&rec)
+        return scenarigo.Attrs{"id": rec.ID.String(), ...}, err
+    }
+}
+```
+
+Per-instance override:
+```go
+var Admin = UserType.Define("admin", scenarigo.Attrs{...},
+    scenarigo.WithInstanceCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+        // different creation path for this instance
+    }),
+)
+```
+
+## Transaction Support
+
+```go
+scenarigo.NewRegistry(
+    scenarigo.WithTx(func(ctx context.Context, fn func(context.Context) error) error {
+        tx, err := pool.Begin(ctx)
+        if err != nil { return err }
+        defer tx.Rollback(ctx)
+        if err := fn(context.WithValue(ctx, txKey{}, tx)); err != nil { return err }
+        return tx.Commit(ctx)
+    }),
+)
+```
+
+## JSON Fixtures (fixturegen)
+
+For cases where JSON-driven fixture loading is preferred:
 
 ```json
 {
     "prototypes": {
         "type:name": {
-            "attrs": {"key": "value"},
-            "dep_refs": {"foreign_key": "$ref:type:name"}
-        }
-    },
-    "scenarios": {
-        "scenario_name": {
-            "extends": ["parent_scenario"],
-            "overrides": {"type:name": {"key": "new_value"}}
+            "attrs": {
+                "key": "value",
+                "foreign_key": "$ref:type:name",
+                "computed_field": "$dynamic"
+            }
         }
     }
 }
 ```
 
-- **Prototype key** is `"type:name"` — type maps to a table, name is the variant (`"default"`, `"admin"`)
-- **`attrs`** — static attribute values
-- **`dep_refs`** — foreign keys auto-populated from dependency's `"id"`. Value is `"$ref:type:name"`
-- **`"$dynamic"`** — placeholder in attrs for values computed at runtime via `AddDynamic`
-- **`scenarios`** — named override sets. `extends` is ordered (left-to-right merge, child wins)
-
-## In Tests
+- **`$ref:type:name`** in attrs — auto-detected dependency reference (resolves to dep's "id")
+- **`$dynamic`** — placeholder for values wired via `AddDynamic`
+- No more `dep_refs` or `scenarios` sections
 
 ```go
-func TestBlogWithPost(t *testing.T) {
-    reg := scenarigotest.NewMemoryRegistry(t)
+reg := scenarigotest.NewMemoryRegistry(t)
+fix := fixturegen.Load(t, reg, `{
+    "prototypes": {
+        "users:default":  {"attrs": {"name": "Alice"}},
+        "blogs:default":  {"attrs": {"title": "My Blog", "owner_id": "$ref:users:default"}}
+    }
+}`)
 
-    fix := fixturegen.Load(t, reg, `{
-        "prototypes": {
-            "blogs:default": {"attrs": {"name": "My Blog"}},
-            "posts:default": {"attrs": {"title": "First Post"}, "dep_refs": {"blog_id": "$ref:blogs:default"}}
-        }
-    }`)
-
-    results := scenarigotest.RunRefs(t, ctx, reg, fix.Ref("posts:default"))
-    scenarigotest.AssertAttr(t, results, fix.Ref("posts:default"), "blog_id", results[fix.Ref("blogs:default")]["id"])
-}
+results := scenarigotest.Run(t, ctx, reg, fix.Instance("blogs:default"))
 ```
 
-## Outside Tests (Dev Server, E2E)
-
-Use `Parse`/`ParseFile`/`BuildAll` — error-returning variants that don't require `testing.TB`:
+### Dynamic Values
 
 ```go
-fix, err := fixturegen.Parse(reg, `{
-    "prototypes": {
-        "users:default": {"attrs": {"name": "Alice"}}
-    }
-}`)
-
-// With dynamics:
-fix, err := fixturegen.Parse(reg, `{
-    "prototypes": {
-        "users:default": {"attrs": {"name": "Alice", "email": "$dynamic"}}
-    }
-}`)
 fix.AddDynamic(fix.Ref("users:default"), "email", func(vc scenarigo.ValueContext) any {
     return fmt.Sprintf("user-%d@test.com", vc.SeqIndex)
 })
-err = fix.BuildAll()
+fix.Build(t) // or fix.BuildAll() outside tests
 ```
+
+### Custom CreateFunc (fixturegen)
+
+```go
+fix.AddCreateFunc("users", func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+    attrs["id"] = "custom-id"
+    return attrs, nil
+})
+```
+
+Note: `AddCreateFunc` takes a type name string (not a PrototypeRef).
 
 ## Co-located Fixtures
 
@@ -95,22 +187,20 @@ Each `fixture.go`:
 
 package tenant
 
-import (
-    "github.com/handgemacht-ai/scenarigo"
-    "github.com/handgemacht-ai/scenarigo/fixturegen"
-)
+import "github.com/handgemacht-ai/scenarigo"
 
-var DefaultRef = scenarigo.Ref("tenants", "default")
+var TenantType = scenarigo.NewType("tenants")
 
-func RegisterFixtures(reg *scenarigo.Registry) error {
-    _, err := fixturegen.Parse(reg, `{
-        "prototypes": {
-            "tenants:default": {
-                "attrs": {"name": "Test Tenant", "is_root": false}
-            }
-        }
-    }`)
-    return err
+var Default = TenantType.Define("default", scenarigo.Attrs{
+    "name":    "Test Tenant",
+    "is_root": false,
+})
+
+// Create returns a CreateFunc for the tenant type
+func Create(pool *pgxpool.Pool) scenarigo.CreateFunc {
+    return func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+        // consumer owns the SQL
+    }
 }
 ```
 
@@ -121,106 +211,56 @@ Central assembly (also behind build tag):
 
 package scenarios
 
-func Setup(s store.Store) (*scenarigo.Registry, error) {
-    reg := scenarigo.NewRegistry(scenarigo.WithDefaultStore(s))
-    for _, register := range []func(*scenarigo.Registry) error{
-        tenant.RegisterFixtures,
-        user.RegisterFixtures,
-        session.RegisterFixtures,
-    } {
-        if err := register(reg); err != nil {
-            return nil, err
-        }
-    }
-    return reg, nil
+func Setup(pool *pgxpool.Pool) *scenarigo.Registry {
+    return scenarigo.NewRegistry(
+        tenant.TenantType.WithCreate(tenant.Create(pool)),
+        user.UserType.WithCreate(user.Create(pool)),
+        session.SessionType.WithCreate(session.Create(pool)),
+    )
 }
 ```
 
 Build: `go build -tags scenario` for dev server, plain `go build` for production.
 
-## Dynamic Values
-
-Use `"$dynamic"` placeholder in JSON, then wire the function in Go:
-
-```go
-fix.AddDynamic(fix.Ref("users:default"), "email", func(vc scenarigo.ValueContext) any {
-    return fmt.Sprintf("user-%d@test.com", vc.SeqIndex)
-})
-fix.Build(t) // or fix.BuildAll() outside tests
-```
-
-`ValueContext` fields: `Ref`, `Attr`, `SeqIndex` (int64, monotonic counter), `Results` (read-only prior records).
-
-When JSON has no `$dynamic` placeholders, `Load`/`Parse` auto-builds. Otherwise call `Build`/`BuildAll` after wiring dynamics.
-
-## Scenarios (Override Composition)
-
-```go
-fix := fixturegen.Load(t, reg, `{
-    "prototypes": {
-        "users:default": {"attrs": {"name": "Default User", "role": "viewer"}}
-    },
-    "scenarios": {
-        "base":  {"overrides": {"users:default": {"role": "editor"}}},
-        "admin": {"extends": ["base"], "overrides": {"users:default": {"role": "admin"}}}
-    }
-}`)
-
-results := scenarigotest.RunScenario(t, ctx, reg, fix.Scenario("admin"))
-// role == "admin" (child wins over parent)
-```
-
-Multi-parent: `"extends": ["inactive", "admin"]` — merges left-to-right, child overrides win.
-
-## Custom Create Functions
-
-Bypass the store for a prototype:
-
-```go
-fix.AddCreateFunc(fix.Ref("users:default"), func(ctx context.Context, typeName string, attrs map[string]any) (map[string]any, error) {
-    attrs["id"] = "custom-id"
-    return attrs, nil
-})
-```
-
-Must return a map with `"id"` if other prototypes depend on it.
-
-## Stores
-
-- `store.MemoryStore` — in-memory, UUID ids + timestamps. Use `scenarigotest.NewMemoryRegistry(t)`.
-- `store/pgxstore.PgxStore` — PostgreSQL via pgx/v5. Supports transactions.
-
 ## Test Helpers (`scenarigotest`)
 
 | Function | Purpose |
 |---|---|
-| `NewMemoryRegistry(t)` | Registry with MemoryStore + fresh sequences |
-| `MustRegister(t, reg, protos...)` | Register, fail test on error |
-| `Run(t, ctx, reg, refs)` | Run refs slice, fail on error |
-| `RunRefs(t, ctx, reg, refs...)` | Run variadic refs, fail on error |
-| `RunScenario(t, ctx, reg, scenario)` | Run scenario, fail on error |
+| `NewMemoryRegistry(t, opts...)` | Registry with logger + sequences + default memory CreateFunc |
+| `TestLogger(t)` | Logger that writes to t.Logf |
+| `Run(t, ctx, reg, entries...)` | Run runnables, fail on error |
 | `AssertCreated(t, results, ref)` | Assert ref exists in results |
 | `AssertAttr(t, results, ref, key, want)` | Assert attribute equals value |
 | `AssertAttrNotEmpty(t, results, ref, key)` | Assert attribute is non-zero |
 
 ## API Summary
 
-| Function | Context | Returns |
-|---|---|---|
-| `fixturegen.Load(t, reg, json)` | Tests | `*Fixture` (fatals on error) |
-| `fixturegen.LoadFile(t, reg, path)` | Tests | `*Fixture` (fatals on error) |
-| `fixturegen.Parse(reg, json)` | Anywhere | `(*Fixture, error)` |
-| `fixturegen.ParseFile(reg, path)` | Anywhere | `(*Fixture, error)` |
-| `fix.Build(t)` | Tests | fatals on error |
-| `fix.BuildAll()` | Anywhere | `error` |
+| Type/Function | Purpose |
+|---|---|
+| `NewType(name)` | Create a type (table name) |
+| `Type.Define(name, attrs, opts...)` | Define an instance under a type |
+| `Type.WithCreate(fn)` | RegistryOption: register type + instances + CreateFunc |
+| `Type.WithMemory()` | RegistryOption: register type + instances with memory CreateFunc |
+| `Instance.With(keyvals...)` | Create Entry with attribute overrides |
+| `Instance.Ref()` | Get PrototypeRef |
+| `Dep(instance)` | Dependency marker (resolves to dep's "id") |
+| `DepField(instance, field)` | Dependency marker (resolves to specific field) |
+| `WithInstanceCreate(fn)` | InstanceOption: per-instance CreateFunc override |
+| `NewRegistry(opts...)` | Create registry |
+| `WithLogger(l)` | RegistryOption: set logger |
+| `WithTx(fn)` | RegistryOption: transaction wrapper |
+| `WithDefaultCreate(fn)` | RegistryOption: fallback CreateFunc |
+| `Registry.Run(ctx, entries...)` | Run runnables, return Results |
+| `Results.Get(instance)` | Lookup result by instance |
+| `MemoryCreateFunc` | Exported in-memory CreateFunc (UUID + timestamps) |
 
 ## Rules
 
-1. Prototype keys are `"type:name"`. Type = table name, name = variant.
-2. `dep_refs` auto-copy the `"id"` from the dependency's created record.
-3. `"$dynamic"` is a placeholder — wire with `AddDynamic` before `Build`/`BuildAll`.
-4. `WithOverride` on `Run` wins over dynamics and static attrs.
-5. Requesting a ref auto-includes all transitive deps. Only pass leaf refs.
-6. Independent prototypes in the same DAG layer execute in parallel.
-7. Scenarios resolve inheritance eagerly at construction time.
-8. Use `//go:build scenario` for fixture files excluded from production.
+1. Types group instances. CreateFunc is per-type (not per-instance, unless WithInstanceCreate is used).
+2. `Dep(instance)` in attrs auto-adds DAG edges and resolves to the dep's "id" after creation.
+3. `Instance.With("key", value)` creates an Entry with overrides — overrides win over everything.
+4. Requesting an instance auto-includes all transitive deps. Only pass leaf instances.
+5. Independent instances in the same DAG layer execute in parallel.
+6. Use `//go:build scenario` for fixture files excluded from production.
+7. Dynamic values use `$dynamic` placeholder in fixturegen JSON, or `SetDynamics` in Go API.
+8. `ValueContext` fields: `Ref`, `Attr`, `SeqIndex` (int64, monotonic counter), `Results` (read-only prior records).

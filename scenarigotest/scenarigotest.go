@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/handgemacht-ai/scenarigo"
-	"github.com/handgemacht-ai/scenarigo/store"
 )
 
 type testLogger struct {
@@ -35,17 +34,17 @@ func TestLogger(t testing.TB) scenarigo.Logger {
 	return &testLogger{t: t}
 }
 
-// NewMemoryRegistry creates a Registry pre-configured with a MemoryStore,
-// TestLogger, and fresh Sequences. It registers cleanup to reset sequences.
+// NewMemoryRegistry creates a Registry pre-configured with TestLogger and
+// fresh Sequences. Pass Type.WithMemory() options to register types.
 func NewMemoryRegistry(t testing.TB, opts ...scenarigo.RegistryOption) *scenarigo.Registry {
 	t.Helper()
 	seqs := scenarigo.NewSequences()
 	t.Cleanup(func() { seqs.Reset() })
 
 	defaults := []scenarigo.RegistryOption{
-		scenarigo.WithDefaultStore(store.NewMemoryStore()),
-		scenarigo.WithDefaultLogger(TestLogger(t)),
+		scenarigo.WithLogger(TestLogger(t)),
 		scenarigo.WithSequences(seqs),
+		scenarigo.WithDefaultCreate(scenarigo.MemoryCreateFunc),
 	}
 	return scenarigo.NewRegistry(append(defaults, opts...)...)
 }
@@ -91,47 +90,11 @@ func AssertAttrNotEmpty(t testing.TB, results scenarigo.Results, ref scenarigo.P
 }
 
 // Run calls Registry.Run and fails the test on error.
-func Run(t testing.TB, ctx context.Context, reg *scenarigo.Registry, refs []scenarigo.PrototypeRef, opts ...scenarigo.RunOption) scenarigo.Results {
+func Run(t testing.TB, ctx context.Context, reg *scenarigo.Registry, entries ...scenarigo.Runnable) scenarigo.Results {
 	t.Helper()
-	results, err := reg.Run(ctx, refs, opts...)
+	results, err := reg.Run(ctx, entries...)
 	if err != nil {
 		t.Fatalf("scenarigo.Run failed: %v", err)
 	}
 	return results
-}
-
-// RunScenario calls scenarigo.RunScenario and fails the test on error.
-func RunScenario(t testing.TB, ctx context.Context, reg *scenarigo.Registry, s *scenarigo.Scenario, opts ...scenarigo.RunOption) scenarigo.Results {
-	t.Helper()
-	results, err := scenarigo.RunScenario(ctx, reg, s, opts...)
-	if err != nil {
-		t.Fatalf("scenarigo.RunScenario failed: %v", err)
-	}
-	return results
-}
-
-// MustRegister registers all prototypes and fails the test on error.
-func MustRegister(t testing.TB, reg *scenarigo.Registry, prototypes ...*scenarigo.Prototype) {
-	t.Helper()
-	for _, p := range prototypes {
-		if err := reg.Register(p); err != nil {
-			t.Fatalf("failed to register %s: %v", p.Ref(), err)
-		}
-	}
-}
-
-// MustScenario creates a Scenario and fails the test on error.
-func MustScenario(t testing.TB, name string, opts ...scenarigo.ScenarioOption) *scenarigo.Scenario {
-	t.Helper()
-	s, err := scenarigo.NewScenario(name, opts...)
-	if err != nil {
-		t.Fatalf("failed to create scenario %q: %v", name, err)
-	}
-	return s
-}
-
-// RunRefs is a shorthand for Run with variadic refs.
-func RunRefs(t testing.TB, ctx context.Context, reg *scenarigo.Registry, refs ...scenarigo.PrototypeRef) scenarigo.Results {
-	t.Helper()
-	return Run(t, ctx, reg, refs)
 }

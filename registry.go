@@ -3,26 +3,34 @@ package scenarigo
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
-	"github.com/handgemacht-ai/scenarigo/store"
+	"github.com/google/uuid"
 )
+
+// TxFunc wraps execution in a consumer-controlled transaction.
+type TxFunc func(ctx context.Context, fn func(context.Context) error) error
 
 // RegistryOption configures a Registry.
 type RegistryOption func(*Registry)
 
-// Registry holds registered prototypes and executes them via a Store.
+// Registry holds registered instances, their CreateFuncs, and executes them.
 type Registry struct {
-	prototypes map[PrototypeRef]*Prototype
-	store      store.Store
-	seqs       *Sequences
-	logger     Logger
+	instances        map[PrototypeRef]*Instance
+	createFuncs      map[string]CreateFunc // keyed by type name
+	defaultCreateFn  CreateFunc            // fallback when no type-specific CreateFunc
+	seqs             *Sequences
+	logger           Logger
+	txFunc           TxFunc
 }
 
 // NewRegistry creates a new Registry with the given options.
 func NewRegistry(opts ...RegistryOption) *Registry {
 	r := &Registry{
-		prototypes: make(map[PrototypeRef]*Prototype),
-		seqs:       NewSequences(),
+		instances:   make(map[PrototypeRef]*Instance),
+		createFuncs: make(map[string]CreateFunc),
+		seqs:        NewSequences(),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -30,15 +38,8 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 	return r
 }
 
-// WithDefaultStore sets the default store for the registry.
-func WithDefaultStore(s store.Store) RegistryOption {
-	return func(r *Registry) {
-		r.store = s
-	}
-}
-
-// WithDefaultLogger sets the default logger for the registry.
-func WithDefaultLogger(l Logger) RegistryOption {
+// WithLogger sets the logger for the registry.
+func WithLogger(l Logger) RegistryOption {
 	return func(r *Registry) {
 		r.logger = l
 	}
@@ -51,62 +52,165 @@ func WithSequences(s *Sequences) RegistryOption {
 	}
 }
 
+// WithTx sets a transaction wrapper for the registry.
+// All creates within a single Run call will be wrapped in this transaction.
+func WithTx(fn TxFunc) RegistryOption {
+	return func(r *Registry) {
+		r.txFunc = fn
+	}
+}
+
+// WithDefaultCreate sets a fallback CreateFunc used when no type-specific
+// CreateFunc is registered. Useful with fixturegen where types are auto-detected.
+func WithDefaultCreate(fn CreateFunc) RegistryOption {
+	return func(r *Registry) {
+		r.defaultCreateFn = fn
+	}
+}
+
+// registerType registers all instances of a Type and associates a CreateFunc.
+func (r *Registry) registerType(t *Type, fn CreateFunc) {
+	r.createFuncs[t.name] = fn
+	for _, inst := range t.instances {
+		if _, exists := r.instances[inst.ref]; exists {
+			panic(fmt.Sprintf("%s: %s", ErrDuplicatePrototype, inst.ref))
+		}
+		r.instances[inst.ref] = inst
+	}
+}
+
 // Refs returns all registered prototype references.
 func (r *Registry) Refs() []PrototypeRef {
-	refs := make([]PrototypeRef, 0, len(r.prototypes))
-	for ref := range r.prototypes {
+	refs := make([]PrototypeRef, 0, len(r.instances))
+	for ref := range r.instances {
 		refs = append(refs, ref)
 	}
 	return refs
 }
 
-// Register adds a prototype to the registry. Returns ErrDuplicatePrototype
-// if a prototype with the same ref is already registered.
-func (r *Registry) Register(p *Prototype) error {
-	if _, exists := r.prototypes[p.ref]; exists {
-		return fmt.Errorf("%w: %s", ErrDuplicatePrototype, p.ref)
+// Results maps prototype references to their created records.
+type Results map[PrototypeRef]map[string]any
+
+// Get returns the result for the given instance, or nil if not found.
+func (res Results) Get(inst *Instance) map[string]any {
+	if inst == nil {
+		return nil
 	}
-	r.prototypes[p.ref] = p
-	return nil
+	return res[inst.ref]
 }
 
-// MustRegister is like Register but panics on error.
-func (r *Registry) MustRegister(p *Prototype) {
-	if err := r.Register(p); err != nil {
-		panic(err)
-	}
-}
-
-// Run creates records for the given prototype refs and all their transitive
+// Run creates records for the given runnables and all their transitive
 // dependencies, respecting dependency ordering via topological layers.
-func (r *Registry) Run(ctx context.Context, refs []PrototypeRef, opts ...RunOption) (Results, error) {
-	cfg := &runConfig{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	s := cfg.store
-	if s == nil {
-		s = r.store
-	}
-
-	logger := cfg.logger
-	if logger == nil {
-		logger = r.logger
-	}
-
+func (r *Registry) Run(ctx context.Context, entries ...Runnable) (Results, error) {
 	seqs := r.seqs
 	if seqs == nil {
 		seqs = defaultSequences
 	}
 
+	// Collect overrides from entries
+	overrides := make(map[PrototypeRef]Attrs)
+	refs := make([]PrototypeRef, 0, len(entries))
+	for _, e := range entries {
+		ref := e.protoRef()
+		refs = append(refs, ref)
+		if o := e.protoOverrides(); o != nil {
+			overrides[ref] = o
+		}
+	}
+
 	e := &executor{
 		registry:  r,
-		store:     s,
-		logger:    logger,
+		logger:    r.logger,
 		seqs:      seqs,
-		overrides: cfg.overrides,
+		overrides: overrides,
 	}
 
 	return e.run(ctx, refs)
+}
+
+// MemoryCreateFunc is a CreateFunc that returns attrs with a generated UUID id
+// and timestamps, suitable for unit tests without a database.
+func MemoryCreateFunc(_ context.Context, _ string, attrs Attrs) (Attrs, error) {
+	record := make(Attrs, len(attrs)+3)
+	for k, v := range attrs {
+		record[k] = v
+	}
+	if _, ok := record["id"]; !ok {
+		record["id"] = uuid.New().String()
+	}
+	now := time.Now().UTC()
+	if _, ok := record["inserted_at"]; !ok {
+		record["inserted_at"] = now
+	}
+	if _, ok := record["updated_at"]; !ok {
+		record["updated_at"] = now
+	}
+	return record, nil
+}
+
+// getCreateFunc returns the CreateFunc for an instance, checking instance-level
+// override first, then type-level, then registry default.
+func (r *Registry) getCreateFunc(inst *Instance) CreateFunc {
+	if inst.createFunc != nil {
+		return inst.createFunc
+	}
+	if fn, ok := r.createFuncs[inst.ref.TypeName]; ok {
+		return fn
+	}
+	return r.defaultCreateFn
+}
+
+// availableInstancesForType returns the string refs of all registered instances
+// of a given type name.
+func (r *Registry) availableInstancesForType(typeName string) []string {
+	var available []string
+	for ref := range r.instances {
+		if ref.TypeName == typeName {
+			available = append(available, ref.String())
+		}
+	}
+	return available
+}
+
+// RegisterInstance adds a single instance directly. Used by fixturegen.
+func (r *Registry) RegisterInstance(inst *Instance) error {
+	if _, exists := r.instances[inst.ref]; exists {
+		return fmt.Errorf("%w: %s", ErrDuplicatePrototype, inst.ref)
+	}
+	r.instances[inst.ref] = inst
+	return nil
+}
+
+// RegisterCreateFunc associates a CreateFunc with a type name. Used by fixturegen.
+func (r *Registry) RegisterCreateFunc(typeName string, fn CreateFunc) {
+	r.createFuncs[typeName] = fn
+}
+
+// instanceRefs implements a thread-safe results map used during execution.
+type instanceRefs struct {
+	mu sync.RWMutex
+	m  map[PrototypeRef]map[string]any
+}
+
+func (ir *instanceRefs) set(ref PrototypeRef, record map[string]any) {
+	ir.mu.Lock()
+	ir.m[ref] = record
+	ir.mu.Unlock()
+}
+
+func (ir *instanceRefs) get(ref PrototypeRef) (map[string]any, bool) {
+	ir.mu.RLock()
+	r, ok := ir.m[ref]
+	ir.mu.RUnlock()
+	return r, ok
+}
+
+func (ir *instanceRefs) snapshot() Results {
+	ir.mu.RLock()
+	defer ir.mu.RUnlock()
+	out := make(Results, len(ir.m))
+	for k, v := range ir.m {
+		out[k] = v
+	}
+	return out
 }

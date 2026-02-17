@@ -6,18 +6,15 @@ import (
 	"sync"
 
 	"github.com/handgemacht-ai/scenarigo/dag"
-	"github.com/handgemacht-ai/scenarigo/internal/resolve"
-	"github.com/handgemacht-ai/scenarigo/store"
 	"golang.org/x/sync/errgroup"
 )
 
-// executor is the unexported engine that orchestrates prototype creation.
+// executor is the unexported engine that orchestrates instance creation.
 type executor struct {
 	registry  *Registry
-	store     store.Store
 	logger    Logger
 	seqs      *Sequences
-	overrides map[PrototypeRef]map[string]any
+	overrides map[PrototypeRef]Attrs
 }
 
 func (e *executor) run(ctx context.Context, refs []PrototypeRef) (Results, error) {
@@ -27,13 +24,13 @@ func (e *executor) run(ctx context.Context, refs []PrototypeRef) (Results, error
 		return nil, err
 	}
 
-	// 2. Build DAG
+	// 2. Build DAG from depMarkers in attrs
 	d := dag.New[PrototypeRef]()
 	for _, ref := range allRefs {
 		d.AddNode(ref)
-		p := e.registry.prototypes[ref]
-		for _, dr := range p.depRefs {
-			if err := d.AddEdge(ref, dr.Ref); err != nil {
+		inst := e.registry.instances[ref]
+		for _, dep := range e.depsOf(inst) {
+			if err := d.AddEdge(ref, dep); err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrCycleDetected, err)
 			}
 		}
@@ -45,48 +42,43 @@ func (e *executor) run(ctx context.Context, refs []PrototypeRef) (Results, error
 		return nil, fmt.Errorf("%w: %v", ErrCycleDetected, err)
 	}
 
-	// 4. Handle transactions
-	var txStore store.Transactional
-	var isTx bool
-	if e.store != nil {
-		txStore, isTx = e.store.(store.Transactional)
-	}
-	if isTx {
-		var txCtx context.Context
-		txCtx, err = txStore.Begin(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("beginning transaction: %w", err)
-		}
-		ctx = txCtx
-		defer func() {
-			if err != nil {
-				_ = txStore.Rollback(ctx)
-			}
-		}()
-	}
-
-	// 5. Execute layers
+	// 4. Execute with optional transaction
 	results := make(Results)
-	for _, layer := range layers {
-		layerResults, layerErr := e.executeLayer(ctx, layer, results)
-		if layerErr != nil {
-			err = layerErr
-			return nil, layerErr
+	execFn := func(ctx context.Context) error {
+		for _, layer := range layers {
+			layerResults, layerErr := e.executeLayer(ctx, layer, results)
+			if layerErr != nil {
+				return layerErr
+			}
+			for ref, record := range layerResults {
+				results[ref] = record
+			}
 		}
-		for ref, record := range layerResults {
-			results[ref] = record
-		}
+		return nil
 	}
 
-	// 6. Commit transaction
-	if isTx {
-		if commitErr := txStore.Commit(ctx); commitErr != nil {
-			err = commitErr
-			return nil, fmt.Errorf("committing transaction: %w", commitErr)
+	if e.registry.txFunc != nil {
+		if err := e.registry.txFunc(ctx, execFn); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := execFn(ctx); err != nil {
+			return nil, err
 		}
 	}
 
 	return results, nil
+}
+
+// depsOf extracts dependency refs from an instance's attrs (depMarker values).
+func (e *executor) depsOf(inst *Instance) []PrototypeRef {
+	var deps []PrototypeRef
+	for _, v := range inst.attrs {
+		if dm, ok := v.(depMarker); ok {
+			deps = append(deps, dm.instance.ref)
+		}
+	}
+	return deps
 }
 
 func (e *executor) collectTransitiveDeps(refs []PrototypeRef) ([]PrototypeRef, error) {
@@ -98,13 +90,16 @@ func (e *executor) collectTransitiveDeps(refs []PrototypeRef) ([]PrototypeRef, e
 		if visited[ref] {
 			return nil
 		}
-		p, ok := e.registry.prototypes[ref]
+		inst, ok := e.registry.instances[ref]
 		if !ok {
-			return fmt.Errorf("%w: %s", ErrNotFound, ref)
+			return &NotFoundError{
+				Ref:       ref,
+				Available: e.registry.availableInstancesForType(ref.TypeName),
+			}
 		}
 		visited[ref] = true
-		for _, dr := range p.depRefs {
-			if err := visit(dr.Ref); err != nil {
+		for _, dep := range e.depsOf(inst) {
+			if err := visit(dep); err != nil {
 				return err
 			}
 		}
@@ -161,37 +156,41 @@ func (e *executor) executeLayer(ctx context.Context, layer []PrototypeRef, resul
 }
 
 func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Results) (map[string]any, error) {
-	p := e.registry.prototypes[ref]
+	inst := e.registry.instances[ref]
 
-	// Start with static attrs
-	attrs := p.Attrs()
+	// Start with static attrs, resolving depMarkers
+	attrs := make(Attrs, len(inst.attrs))
+	for k, v := range inst.attrs {
+		if dm, ok := v.(depMarker); ok {
+			// Resolve dependency
+			depResult, found := results[dm.instance.ref]
+			if !found {
+				return nil, fmt.Errorf("%w: %s not found in results (needed by %s attr %q)",
+					ErrDepResolution, dm.instance.ref, ref, k)
+			}
+			resolved, fieldFound := depResult[dm.field]
+			if !fieldFound {
+				return nil, fmt.Errorf("%w: %s has no %q field (needed by %s attr %q)",
+					ErrDepResolution, dm.instance.ref, dm.field, ref, k)
+			}
+			attrs[k] = resolved
+		} else {
+			attrs[k] = v
+		}
+	}
 
 	// Resolve dynamic values
-	for key, fn := range p.dynamics {
-		vc := ValueContext{
-			Ref:      ref,
-			Attr:     key,
-			SeqIndex: e.seqs.Next(ref, key),
-			Results:  results,
+	if inst.dynamics != nil {
+		for key, fn := range inst.dynamics {
+			vc := ValueContext{
+				Ref:      ref,
+				Attr:     key,
+				SeqIndex: e.seqs.Next(ref, key),
+				Results:  results,
+			}
+			attrs[key] = fn(vc)
 		}
-		attrs[key] = fn(vc)
 	}
-
-	// Resolve dependency references
-	depRefs := make([]resolve.DepRef, len(p.depRefs))
-	for i, dr := range p.depRefs {
-		depRefs[i] = resolve.DepRef{Attr: dr.Attr, Key: dr.Ref.String()}
-	}
-	// Convert Results to string-keyed map for resolve package
-	stringResults := make(map[string]map[string]any, len(results))
-	for k, v := range results {
-		stringResults[k.String()] = v
-	}
-	resolved, err := resolve.Attrs(attrs, depRefs, stringResults)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDepResolution, err)
-	}
-	attrs = resolved
 
 	// Apply per-run overrides (override wins over everything)
 	if overrides, ok := e.overrides[ref]; ok {
@@ -204,17 +203,15 @@ func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Resu
 		e.logger.Debugf("creating %s with %d attrs", ref, len(attrs))
 	}
 
-	// Call create func or store
-	var record map[string]any
-	if p.createFunc != nil {
-		record, err = p.createFunc(ctx, ref.TypeName, attrs)
-	} else if e.store != nil {
-		record, err = e.store.Create(ctx, ref.TypeName, attrs)
-	} else {
-		return nil, fmt.Errorf("creating %s: no store configured and no CreateFunc set", ref)
+	// Get CreateFunc
+	createFn := e.registry.getCreateFunc(inst)
+	if createFn == nil {
+		return nil, &MissingCreateFuncError{TypeName: ref.TypeName, Ref: ref}
 	}
+
+	record, err := createFn(ctx, ref.TypeName, attrs)
 	if err != nil {
-		return nil, fmt.Errorf("creating %s: %w: %w", ref, ErrStoreFailed, err)
+		return nil, fmt.Errorf("creating %s: %w: %w", ref, ErrCreateFailed, err)
 	}
 
 	if e.logger != nil {

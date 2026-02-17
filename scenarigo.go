@@ -1,9 +1,9 @@
 // Package scenarigo provides deterministic, composable test fixtures for Go
-// services. It implements a named-prototype model with automatic dependency
-// resolution, layer-based parallel execution, and scenario composition.
+// services. It implements a type-builder model with automatic dependency
+// resolution, layer-based parallel execution, and inline dependency markers.
 package scenarigo
 
-// PrototypeRef uniquely identifies a prototype by its type name and instance name.
+// PrototypeRef uniquely identifies an instance by its type name and instance name.
 type PrototypeRef struct {
 	// TypeName is the database table or resource type (e.g. "users", "posts").
 	TypeName string
@@ -21,11 +21,8 @@ func Ref(typeName, name string) PrototypeRef {
 	return PrototypeRef{TypeName: typeName, Name: name}
 }
 
-// Attrs is a convenience alias for prototype attribute maps.
+// Attrs is a convenience alias for attribute maps.
 type Attrs = map[string]any
-
-// Results maps prototype references to their created records.
-type Results map[PrototypeRef]map[string]any
 
 // ValueContext provides context to dynamic value functions during attribute resolution.
 type ValueContext struct {

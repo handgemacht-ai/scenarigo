@@ -16,16 +16,13 @@ func TestTestLoggerDoesNotPanic(t *testing.T) {
 }
 
 func TestNewMemoryRegistryCreatesWorkingRegistry(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-	ref := scenarigo.Ref("users", "default")
-	reg.MustRegister(scenarigo.NewPrototype(ref, scenarigo.WithAttr("name", "Alice")))
+	userType := scenarigo.NewType("users")
+	alice := userType.Define("alice", scenarigo.Attrs{"name": "Alice"})
 
-	results, err := reg.Run(context.Background(), []scenarigo.PrototypeRef{ref})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if results[ref]["name"] != "Alice" {
-		t.Fatalf("expected Alice, got %v", results[ref]["name"])
+	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
+	results := scenarigotest.Run(t, context.Background(), reg, alice)
+	if results[alice.Ref()]["name"] != "Alice" {
+		t.Fatalf("expected Alice, got %v", results[alice.Ref()]["name"])
 	}
 }
 
@@ -48,38 +45,10 @@ func TestAssertAttrNotEmpty(t *testing.T) {
 }
 
 func TestRunConvenience(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-	ref := scenarigo.Ref("users", "default")
-	scenarigotest.MustRegister(t, reg, scenarigo.NewPrototype(ref, scenarigo.WithAttr("name", "Alice")))
+	userType := scenarigo.NewType("users")
+	alice := userType.Define("alice", scenarigo.Attrs{"name": "Alice"})
 
-	results := scenarigotest.Run(t, context.Background(), reg, []scenarigo.PrototypeRef{ref})
-	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
-}
-
-func TestMustRegisterDuplicateFails(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-	ref := scenarigo.Ref("users", "default")
-	p := scenarigo.NewPrototype(ref)
-	scenarigotest.MustRegister(t, reg, p)
-
-	// Second registration should fail, but we can't test Fatalf easily
-	// without a fakeT. Just verify the first registration works.
-	results := scenarigotest.Run(t, context.Background(), reg, []scenarigo.PrototypeRef{ref})
-	scenarigotest.AssertCreated(t, results, ref)
-}
-
-func TestRunScenarioConvenience(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-	ref := scenarigo.Ref("users", "default")
-	scenarigotest.MustRegister(t, reg, scenarigo.NewPrototype(ref, scenarigo.WithAttr("name", "Default")))
-
-	s, err := scenarigo.NewScenario("test",
-		scenarigo.WithPrototypeOverride(ref, map[string]any{"name": "Override"}),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	results := scenarigotest.RunScenario(t, context.Background(), reg, s)
-	scenarigotest.AssertAttr(t, results, ref, "name", "Override")
+	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
+	results := scenarigotest.Run(t, context.Background(), reg, alice)
+	scenarigotest.AssertAttr(t, results, alice.Ref(), "name", "Alice")
 }

@@ -5,72 +5,65 @@ import (
 	"testing"
 
 	"github.com/handgemacht-ai/scenarigo"
-	"github.com/handgemacht-ai/scenarigo/fixturegen"
 	"github.com/handgemacht-ai/scenarigo/scenarigotest"
 )
 
+var (
+	blogType = scenarigo.NewType("blogs")
+	postType = scenarigo.NewType("posts")
+	userType = scenarigo.NewType("users")
+
+	blog    = blogType.Define("default", scenarigo.Attrs{"name": "My Blog"})
+	post    = postType.Define("default", scenarigo.Attrs{"title": "First Post", "blog_id": scenarigo.Dep(blog)})
+	user    = userType.Define("default", scenarigo.Attrs{"name": "Alice"})
+	ownerBlog = blogType.Define("owned", scenarigo.Attrs{"title": "My Blog", "owner_id": scenarigo.Dep(user)})
+)
+
 func TestBlogWithPost(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
+	reg := scenarigotest.NewMemoryRegistry(t,
+		blogType.WithMemory(), postType.WithMemory(),
+	)
 
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"blogs:default": { "attrs": {"name": "My Blog"} },
-			"posts:default": { "attrs": {"title": "First Post"}, "dep_refs": {"blog_id": "$ref:blogs:default"} }
-		}
-	}`)
+	results := scenarigotest.Run(t, context.Background(), reg, post)
 
-	blogRef := fix.Ref("blogs:default")
-	postRef := fix.Ref("posts:default")
-
-	results := scenarigotest.RunRefs(t, context.Background(), reg, postRef)
-
-	// Blog was auto-created as a dependency
-	scenarigotest.AssertCreated(t, results, blogRef)
-	scenarigotest.AssertCreated(t, results, postRef)
-
-	// post.blog_id == blog.id
-	scenarigotest.AssertAttr(t, results, postRef, "blog_id", results[blogRef]["id"])
+	scenarigotest.AssertCreated(t, results, blog.Ref())
+	scenarigotest.AssertCreated(t, results, post.Ref())
+	scenarigotest.AssertAttr(t, results, post.Ref(), "blog_id", results[blog.Ref()]["id"])
 }
 
 func TestThreeLevelDeps(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
+	commentType := scenarigo.NewType("comments")
+	comment := commentType.Define("default", scenarigo.Attrs{
+		"body":    "Nice!",
+		"post_id": scenarigo.Dep(post),
+	})
 
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default":    { "attrs": {"name": "Alice"} },
-			"blogs:default":    { "attrs": {"title": "My Blog"}, "dep_refs": {"owner_id": "$ref:users:default"} },
-			"posts:default":    { "attrs": {"title": "First Post"}, "dep_refs": {"blog_id": "$ref:blogs:default"} },
-			"comments:default": { "attrs": {"body": "Nice!"}, "dep_refs": {"post_id": "$ref:posts:default"} }
-		}
-	}`)
+	reg := scenarigotest.NewMemoryRegistry(t,
+		blogType.WithMemory(), postType.WithMemory(), commentType.WithMemory(),
+	)
 
-	results := scenarigotest.RunRefs(t, context.Background(), reg, fix.Ref("comments:default"))
+	results := scenarigotest.Run(t, context.Background(), reg, comment)
 
-	scenarigotest.AssertCreated(t, results, fix.Ref("users:default"))
-	scenarigotest.AssertCreated(t, results, fix.Ref("blogs:default"))
-	scenarigotest.AssertCreated(t, results, fix.Ref("posts:default"))
-	scenarigotest.AssertCreated(t, results, fix.Ref("comments:default"))
+	scenarigotest.AssertCreated(t, results, blog.Ref())
+	scenarigotest.AssertCreated(t, results, post.Ref())
+	scenarigotest.AssertCreated(t, results, comment.Ref())
 }
 
 func TestDynamicAttrs(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "$dynamic"} }
-		}
-	}`)
-
-	ref := fix.Ref("users:default")
-	fix.AddDynamic(ref, "name", func(vc scenarigo.ValueContext) any {
-		names := []string{"Alice", "Bob", "Carol"}
-		return names[vc.SeqIndex%int64(len(names))]
+	dynUserType := scenarigo.NewType("dyn_users")
+	dynUser := dynUserType.Define("default", scenarigo.Attrs{})
+	dynUser.SetDynamics(map[string]scenarigo.DynamicValue{
+		"name": func(vc scenarigo.ValueContext) any {
+			names := []string{"Alice", "Bob", "Carol"}
+			return names[vc.SeqIndex%int64(len(names))]
+		},
 	})
-	fix.Build(t)
 
-	r1 := scenarigotest.RunRefs(t, context.Background(), reg, ref)
-	r2 := scenarigotest.RunRefs(t, context.Background(), reg, ref)
+	reg := scenarigotest.NewMemoryRegistry(t, dynUserType.WithMemory())
 
-	scenarigotest.AssertAttr(t, r1, ref, "name", "Alice")
-	scenarigotest.AssertAttr(t, r2, ref, "name", "Bob")
+	r1 := scenarigotest.Run(t, context.Background(), reg, dynUser)
+	r2 := scenarigotest.Run(t, context.Background(), reg, dynUser)
+
+	scenarigotest.AssertAttr(t, r1, dynUser.Ref(), "name", "Alice")
+	scenarigotest.AssertAttr(t, r2, dynUser.Ref(), "name", "Bob")
 }

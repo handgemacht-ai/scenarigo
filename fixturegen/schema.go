@@ -10,19 +10,15 @@ import (
 // fixtureSchema is the top-level JSON structure.
 type fixtureSchema struct {
 	Prototypes map[string]prototypeSchema `json:"prototypes"`
-	Scenarios  map[string]scenarioSchema  `json:"scenarios"`
 }
 
 // prototypeSchema describes a prototype in JSON.
+// Attrs may contain:
+//   - static values
+//   - "$dynamic" placeholder for dynamic values
+//   - "$ref:type:name" for dependency references (auto-detected)
 type prototypeSchema struct {
-	Attrs   map[string]any    `json:"attrs"`
-	DepRefs map[string]string `json:"dep_refs"`
-}
-
-// scenarioSchema describes a scenario in JSON.
-type scenarioSchema struct {
-	Extends   []string                  `json:"extends"`
-	Overrides map[string]map[string]any `json:"overrides"`
+	Attrs map[string]any `json:"attrs"`
 }
 
 const (

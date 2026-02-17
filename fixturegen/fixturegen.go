@@ -1,40 +1,42 @@
 // Package fixturegen provides a JSON-driven fixture loader for scenarigo.
-// It allows defining prototypes and scenarios in JSON (inline or file) and
-// wiring dynamic values and custom create functions from Go.
+// It allows defining prototypes in JSON (inline or file) and wiring dynamic
+// values and custom create functions from Go.
 package fixturegen
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/handgemacht-ai/scenarigo"
 )
 
 // Fixture holds parsed JSON definitions and Go-side additions (dynamics, create funcs).
-// Call Build or BuildAll to register prototypes, then use Scenario to retrieve named scenarios.
+// Call Build or BuildAll to register instances, then use Ref to look up references.
 type Fixture struct {
-	reg     *scenarigo.Registry
-	schema  fixtureSchema
-	dynMap  map[scenarigo.PrototypeRef]map[string]scenarigo.DynamicValue
-	cfMap   map[scenarigo.PrototypeRef]scenarigo.CreateFunc
-	built   bool
-	scenMap map[string]*scenarigo.Scenario
+	reg    *scenarigo.Registry
+	schema fixtureSchema
+	dynMap map[scenarigo.PrototypeRef]map[string]scenarigo.DynamicValue
+	cfMap  map[string]scenarigo.CreateFunc // keyed by type name
+	built  bool
+	// instances tracks created instances for Dep resolution
+	instances map[scenarigo.PrototypeRef]*scenarigo.Instance
 }
 
 func newFixture(reg *scenarigo.Registry, schema fixtureSchema) *Fixture {
 	return &Fixture{
-		reg:     reg,
-		schema:  schema,
-		dynMap:  make(map[scenarigo.PrototypeRef]map[string]scenarigo.DynamicValue),
-		cfMap:   make(map[scenarigo.PrototypeRef]scenarigo.CreateFunc),
-		scenMap: make(map[string]*scenarigo.Scenario),
+		reg:       reg,
+		schema:    schema,
+		dynMap:    make(map[scenarigo.PrototypeRef]map[string]scenarigo.DynamicValue),
+		cfMap:     make(map[string]scenarigo.CreateFunc),
+		instances: make(map[scenarigo.PrototypeRef]*scenarigo.Instance),
 	}
 }
 
 // Parse parses inline JSON and returns a Fixture. If no $dynamic placeholders
-// exist, prototypes are registered immediately (auto-build).
+// exist, instances are registered immediately (auto-build).
 func Parse(reg *scenarigo.Registry, jsonStr string) (*Fixture, error) {
 	var schema fixtureSchema
 	if err := json.Unmarshal([]byte(jsonStr), &schema); err != nil {
@@ -58,8 +60,7 @@ func ParseFile(reg *scenarigo.Registry, path string) (*Fixture, error) {
 	return Parse(reg, string(data))
 }
 
-// Load parses inline JSON and returns a Fixture. If no $dynamic placeholders
-// exist, prototypes are registered immediately (auto-build).
+// Load parses inline JSON and returns a Fixture. Calls t.Fatal on error.
 func Load(t testing.TB, reg *scenarigo.Registry, jsonStr string) *Fixture {
 	t.Helper()
 	f, err := Parse(reg, jsonStr)
@@ -88,6 +89,23 @@ func (f *Fixture) Ref(key string) scenarigo.PrototypeRef {
 	return ref
 }
 
+// Instance returns the *Instance for a given "type:name" key.
+// Panics if not found or not built.
+func (f *Fixture) Instance(key string) *scenarigo.Instance {
+	if !f.built {
+		panic("fixturegen: Instance called before Build")
+	}
+	ref, err := parseRef(key)
+	if err != nil {
+		panic(err)
+	}
+	inst, ok := f.instances[ref]
+	if !ok {
+		panic(fmt.Sprintf("fixturegen: unknown instance %s", key))
+	}
+	return inst
+}
+
 // AddDynamic registers a dynamic value function for an attribute marked as $dynamic.
 func (f *Fixture) AddDynamic(ref scenarigo.PrototypeRef, attr string, fn scenarigo.DynamicValue) {
 	if f.built {
@@ -99,134 +117,121 @@ func (f *Fixture) AddDynamic(ref scenarigo.PrototypeRef, attr string, fn scenari
 	f.dynMap[ref][attr] = fn
 }
 
-// AddCreateFunc attaches a custom create function to a prototype.
-func (f *Fixture) AddCreateFunc(ref scenarigo.PrototypeRef, fn scenarigo.CreateFunc) {
+// AddCreateFunc attaches a custom create function to a type.
+func (f *Fixture) AddCreateFunc(typeName string, fn scenarigo.CreateFunc) {
 	if f.built {
 		panic("fixturegen: AddCreateFunc called after Build")
 	}
-	f.cfMap[ref] = fn
+	f.cfMap[typeName] = fn
 }
 
-// BuildAll registers all prototypes and builds all scenarios. It is idempotent.
+// BuildAll registers all instances. It is idempotent.
 func (f *Fixture) BuildAll() error {
 	if f.built {
 		return nil
 	}
 	f.built = true
 
-	// Register prototypes.
+	// First pass: create all instances (without dep resolution, just collecting)
+	// We need all instances created first so $ref: can resolve to Instance pointers.
+	type pending struct {
+		ref  scenarigo.PrototypeRef
+		ps   prototypeSchema
+		inst *scenarigo.Instance
+	}
+
+	// Create bare instances first to build the ref->Instance map
+	var items []pending
 	for key, ps := range f.schema.Prototypes {
 		ref, err := parseRef(key)
 		if err != nil {
 			return fmt.Errorf("fixturegen: %w", err)
 		}
+		items = append(items, pending{ref: ref, ps: ps})
+	}
 
-		var opts []scenarigo.PrototypeOption
-
-		// Static attrs (skip $dynamic placeholders).
-		for attr, val := range ps.Attrs {
-			if s, ok := val.(string); ok && s == dynamicPlaceholder {
-				continue
-			}
-			opts = append(opts, scenarigo.WithAttr(attr, val))
-		}
-
-		// Dep refs.
-		for attr, refStr := range ps.DepRefs {
-			depKey := refStr
-			if len(depKey) > len(refPrefix) && depKey[:len(refPrefix)] == refPrefix {
-				depKey = depKey[len(refPrefix):]
-			}
-			depRef, err := parseRef(depKey)
-			if err != nil {
-				return fmt.Errorf("fixturegen: dep_ref %q: %w", refStr, err)
-			}
-			opts = append(opts, scenarigo.WithDepRef(attr, depRef))
-		}
-
-		// Dynamic values.
-		if dyns, ok := f.dynMap[ref]; ok {
-			for attr, fn := range dyns {
-				opts = append(opts, scenarigo.WithDynamic(attr, fn))
-			}
-		}
-
-		// Create func.
-		if cf, ok := f.cfMap[ref]; ok {
-			opts = append(opts, scenarigo.WithCreateFunc(cf))
-		}
-
-		p := scenarigo.NewPrototype(ref, opts...)
-		if err := f.reg.Register(p); err != nil {
-			return fmt.Errorf("fixturegen: registering %s: %w", key, err)
+	// Build a temporary Type per type-name to produce Instances
+	types := make(map[string]*scenarigo.Type)
+	for _, item := range items {
+		if _, ok := types[item.ref.TypeName]; !ok {
+			types[item.ref.TypeName] = scenarigo.NewType(item.ref.TypeName)
 		}
 	}
 
-	// Build scenarios in dependency order (extends references).
-	for name, ss := range f.schema.Scenarios {
-		if _, err := f.buildScenarioErr(name, ss); err != nil {
-			return err
+	// Create instances with static attrs only (no deps yet)
+	tempInstances := make(map[scenarigo.PrototypeRef]*scenarigo.Instance)
+	for _, item := range items {
+		attrs := make(scenarigo.Attrs)
+		for attr, val := range item.ps.Attrs {
+			if s, ok := val.(string); ok && s == dynamicPlaceholder {
+				continue
+			}
+			if s, ok := val.(string); ok && strings.HasPrefix(s, refPrefix) {
+				// Will be resolved in second pass
+				continue
+			}
+			attrs[attr] = val
+		}
+
+		// Get dynamic values for this instance
+		var instOpts []scenarigo.InstanceOption
+		// We'll use a temporary type to define the instance
+		t := types[item.ref.TypeName]
+		inst := t.Define(item.ref.Name, attrs, instOpts...)
+		tempInstances[item.ref] = inst
+
+		// Set dynamics
+		if dyns, ok := f.dynMap[item.ref]; ok {
+			if inst.Dynamics() == nil {
+				inst.SetDynamics(make(map[string]scenarigo.DynamicValue))
+			}
+			for attr, fn := range dyns {
+				inst.Dynamics()[attr] = fn
+			}
+		}
+	}
+
+	// Second pass: resolve $ref: in attrs to Dep markers
+	for _, item := range items {
+		inst := tempInstances[item.ref]
+		for attr, val := range item.ps.Attrs {
+			if s, ok := val.(string); ok && strings.HasPrefix(s, refPrefix) {
+				depKey := s[len(refPrefix):]
+				depRef, err := parseRef(depKey)
+				if err != nil {
+					return fmt.Errorf("fixturegen: attr %q ref %q: %w", attr, s, err)
+				}
+				depInst, ok := tempInstances[depRef]
+				if !ok {
+					return fmt.Errorf("fixturegen: attr %q references unknown prototype %q", attr, depKey)
+				}
+				inst.SetAttr(attr, scenarigo.Dep(depInst))
+			}
+		}
+	}
+
+	// Register instances and CreateFuncs with the registry
+	for typeName, t := range types {
+		if fn, ok := f.cfMap[typeName]; ok {
+			f.reg.RegisterCreateFunc(typeName, fn)
+		}
+		for _, inst := range t.Instances() {
+			if err := f.reg.RegisterInstance(inst); err != nil {
+				return fmt.Errorf("fixturegen: registering %s: %w", inst.Ref(), err)
+			}
+			f.instances[inst.Ref()] = inst
 		}
 	}
 
 	return nil
 }
 
-// Build registers all prototypes and builds all scenarios. It is idempotent.
+// Build registers all instances. Calls t.Fatal on error.
 func (f *Fixture) Build(t testing.TB) {
 	t.Helper()
 	if err := f.BuildAll(); err != nil {
 		t.Fatalf("%v", err)
 	}
-}
-
-func (f *Fixture) buildScenarioErr(name string, ss scenarioSchema) (*scenarigo.Scenario, error) {
-	if s, ok := f.scenMap[name]; ok {
-		return s, nil
-	}
-
-	var opts []scenarigo.ScenarioOption
-
-	// Resolve parent scenarios.
-	for _, parentName := range ss.Extends {
-		parentSchema, ok := f.schema.Scenarios[parentName]
-		if !ok {
-			return nil, fmt.Errorf("fixturegen: scenario %q extends unknown scenario %q", name, parentName)
-		}
-		parent, err := f.buildScenarioErr(parentName, parentSchema)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, scenarigo.ExtendsScenario(parent))
-	}
-
-	// Add overrides.
-	for refKey, attrs := range ss.Overrides {
-		ref, err := parseRef(refKey)
-		if err != nil {
-			return nil, fmt.Errorf("fixturegen: scenario %q override: %w", name, err)
-		}
-		opts = append(opts, scenarigo.WithPrototypeOverride(ref, attrs))
-	}
-
-	s, err := scenarigo.NewScenario(name, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("fixturegen: creating scenario %q: %w", name, err)
-	}
-	f.scenMap[name] = s
-	return s, nil
-}
-
-// Scenario returns a named scenario. Panics if not found or not built.
-func (f *Fixture) Scenario(name string) *scenarigo.Scenario {
-	if !f.built {
-		panic("fixturegen: Scenario called before Build")
-	}
-	s, ok := f.scenMap[name]
-	if !ok {
-		panic("fixturegen: unknown scenario " + name)
-	}
-	return s
 }
 
 // hasDynamicPlaceholders checks if any prototype attribute uses $dynamic.

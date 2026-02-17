@@ -6,112 +6,93 @@ import (
 	"testing"
 
 	"github.com/handgemacht-ai/scenarigo"
-	"github.com/handgemacht-ai/scenarigo/fixturegen"
 	"github.com/handgemacht-ai/scenarigo/scenarigotest"
 )
 
-func TestScenarioInheritance(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
+var (
+	userType = scenarigo.NewType("users")
+	blogType = scenarigo.NewType("blogs")
+	postType = scenarigo.NewType("posts")
 
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Default User", "role": "viewer"} }
-		},
-		"scenarios": {
-			"base":  { "overrides": {"users:default": {"role": "editor"}} },
-			"admin": { "extends": ["base"], "overrides": {"users:default": {"role": "admin", "name": "Admin User"}} }
-		}
-	}`)
-
-	userRef := fix.Ref("users:default")
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin"))
-
-	// Child override wins
-	scenarigotest.AssertAttr(t, results, userRef, "role", "admin")
-	scenarigotest.AssertAttr(t, results, userRef, "name", "Admin User")
-}
-
-func TestMultiParentInheritance(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Default", "role": "viewer", "active": true} }
-		},
-		"scenarios": {
-			"inactive":       { "overrides": {"users:default": {"active": false}} },
-			"admin":          { "overrides": {"users:default": {"role": "admin"}} },
-			"inactive_admin": { "extends": ["inactive", "admin"] }
-		}
-	}`)
-
-	userRef := fix.Ref("users:default")
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("inactive_admin"))
-
-	// Inherits from both parents
-	scenarigotest.AssertAttr(t, results, userRef, "active", false)
-	scenarigotest.AssertAttr(t, results, userRef, "role", "admin")
-	scenarigotest.AssertAttr(t, results, userRef, "name", "Default")
-}
-
-func TestScenarioWithDepsAndDynamics(t *testing.T) {
-	reg := scenarigotest.NewMemoryRegistry(t)
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Alice", "role": "viewer", "email": "$dynamic"} },
-			"blogs:default": { "attrs": {"title": "My Blog"}, "dep_refs": {"owner_id": "$ref:users:default"} },
-			"posts:default": { "attrs": {"title": "Draft"}, "dep_refs": {"blog_id": "$ref:blogs:default"} }
-		},
-		"scenarios": {
-			"published":  { "overrides": {"posts:default": {"title": "Published Post"}} },
-			"admin_blog": {
-				"extends": ["published"],
-				"overrides": {"users:default": {"role": "admin"}}
-			}
-		}
-	}`)
-
-	fix.AddDynamic(fix.Ref("users:default"), "email", func(vc scenarigo.ValueContext) any {
-		return fmt.Sprintf("user-%d@test.com", vc.SeqIndex)
+	defaultUser = userType.Define("default", scenarigo.Attrs{
+		"name": "Default User",
+		"role": "viewer",
 	})
-	fix.Build(t)
+	defaultBlog = blogType.Define("default", scenarigo.Attrs{
+		"title":    "My Blog",
+		"owner_id": scenarigo.Dep(defaultUser),
+	})
+	defaultPost = postType.Define("default", scenarigo.Attrs{
+		"title":   "Draft",
+		"blog_id": scenarigo.Dep(defaultBlog),
+	})
+)
 
-	results := scenarigotest.RunScenario(t, context.Background(), reg, fix.Scenario("admin_blog"))
+func TestOverrideRole(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t,
+		userType.WithMemory(), blogType.WithMemory(), postType.WithMemory(),
+	)
 
-	userRef := fix.Ref("users:default")
-	blogRef := fix.Ref("blogs:default")
-	postRef := fix.Ref("posts:default")
+	results := scenarigotest.Run(t, context.Background(), reg,
+		defaultUser.With("role", "admin"),
+	)
+	scenarigotest.AssertAttr(t, results, defaultUser.Ref(), "role", "admin")
+	scenarigotest.AssertAttr(t, results, defaultUser.Ref(), "name", "Default User")
+}
 
-	scenarigotest.AssertAttr(t, results, userRef, "role", "admin")
-	scenarigotest.AssertAttr(t, results, postRef, "title", "Published Post")
-	scenarigotest.AssertAttr(t, results, blogRef, "owner_id", results[userRef]["id"])
+func TestDepsWithOverrides(t *testing.T) {
+	reg := scenarigotest.NewMemoryRegistry(t,
+		userType.WithMemory(), blogType.WithMemory(), postType.WithMemory(),
+	)
+
+	results := scenarigotest.Run(t, context.Background(), reg,
+		defaultUser.With("role", "admin"),
+		defaultPost.With("title", "Published Post"),
+	)
+
+	scenarigotest.AssertAttr(t, results, defaultUser.Ref(), "role", "admin")
+	scenarigotest.AssertAttr(t, results, defaultPost.Ref(), "title", "Published Post")
+	scenarigotest.AssertAttr(t, results, defaultBlog.Ref(), "owner_id", results[defaultUser.Ref()]["id"])
 }
 
 func TestCustomCreateFunc(t *testing.T) {
-	reg := scenarigo.NewRegistry() // no store needed
-
-	fix := fixturegen.Load(t, reg, `{
-		"prototypes": {
-			"users:default": { "attrs": {"name": "Alice", "source": "$dynamic"} }
-		}
-	}`)
-
-	ref := fix.Ref("users:default")
-	fix.AddDynamic(ref, "source", func(vc scenarigo.ValueContext) any {
-		return "api"
+	customUserType := scenarigo.NewType("custom_users")
+	customUser := customUserType.Define("default", scenarigo.Attrs{"name": "Alice"})
+	customUser.SetDynamics(map[string]scenarigo.DynamicValue{
+		"source": func(vc scenarigo.ValueContext) any { return "api" },
 	})
-	fix.AddCreateFunc(ref, func(ctx context.Context, typeName string, attrs map[string]any) (map[string]any, error) {
-		attrs["id"] = "api-generated-id"
-		return attrs, nil
-	})
-	fix.Build(t)
 
-	results, err := reg.Run(context.Background(), []scenarigo.PrototypeRef{ref})
+	reg := scenarigo.NewRegistry(
+		customUserType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+			attrs["id"] = "api-generated-id"
+			return attrs, nil
+		}),
+	)
+
+	results, err := reg.Run(context.Background(), customUser)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	scenarigotest.AssertAttr(t, results, customUser.Ref(), "name", "Alice")
+	scenarigotest.AssertAttr(t, results, customUser.Ref(), "id", "api-generated-id")
+}
 
-	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
-	scenarigotest.AssertAttr(t, results, ref, "id", "api-generated-id")
+func TestDynamicEmail(t *testing.T) {
+	dynUserType := scenarigo.NewType("dyn_users")
+	dynUser := dynUserType.Define("default", scenarigo.Attrs{"name": "Alice"})
+	dynUser.SetDynamics(map[string]scenarigo.DynamicValue{
+		"email": func(vc scenarigo.ValueContext) any {
+			return fmt.Sprintf("user-%d@test.com", vc.SeqIndex)
+		},
+	})
+
+	reg := scenarigotest.NewMemoryRegistry(t, dynUserType.WithMemory())
+	r1 := scenarigotest.Run(t, context.Background(), reg, dynUser)
+	r2 := scenarigotest.Run(t, context.Background(), reg, dynUser)
+
+	e1 := r1[dynUser.Ref()]["email"].(string)
+	e2 := r2[dynUser.Ref()]["email"].(string)
+	if e1 == e2 {
+		t.Fatalf("expected different emails, both got %s", e1)
+	}
 }
