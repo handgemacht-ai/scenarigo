@@ -14,7 +14,6 @@ examples:
 
 tidy:
 	go mod tidy
-	cd store/pgxstore && go mod tidy
 
 clean:
 	go clean -cache -testcache

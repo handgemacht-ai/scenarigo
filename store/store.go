@@ -20,20 +20,3 @@ type Transactional interface {
 	Rollback(ctx context.Context) error
 }
 
-// ConcurrencyAware is an optional interface for stores that declare
-// whether concurrent creates within a layer are safe.
-type ConcurrencyAware interface {
-	// ConcurrentLayerOK returns true if concurrent Create calls within a single
-	// execution layer are safe.
-	ConcurrentLayerOK() bool
-}
-
-// CreateOptions provides additional context to store implementations.
-type CreateOptions struct {
-	// PrototypeRef is the string representation of the prototype reference.
-	PrototypeRef string
-	// TypeName is the type name of the record being created.
-	TypeName string
-	// LayerIndex is the index of the execution layer this create belongs to.
-	LayerIndex int
-}

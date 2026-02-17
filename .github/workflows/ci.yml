@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ["1.22", "1.23"]
+        go-version: ["1.25", "1.26"]
 
     services:
       postgres:
@@ -36,9 +36,7 @@ jobs:
           go-version: ${{ matrix.go-version }}
 
       - name: Download dependencies
-        run: |
-          go mod download
-          cd store/pgxstore && go mod download
+        run: go mod download
 
       - name: Build
         run: go build ./...
@@ -46,11 +44,8 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test core
-        run: go test -race -count=1 ./dag/... ./store/... ./internal/... ./seed/... ./scenarigotest/... .
-
-      - name: Test pgxstore
-        run: cd store/pgxstore && go test -race -count=1 ./...
+      - name: Test
+        run: go test -race -count=1 ./...
         env:
           PGXSTORE_TEST_DSN: postgres://test:test@localhost:5432/scenarigo_test?sslmode=disable
 
@@ -61,7 +56,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "1.26"
 
       - uses: golangci/golangci-lint-action@v6
         with:

@@ -248,6 +248,27 @@ func TestEmptyPrototype(t *testing.T) {
 	}
 }
 
+func TestRegistryRefs(t *testing.T) {
+	reg := newTestRegistry(t)
+	userRef := scenarigo.Ref("users", "default")
+	postRef := scenarigo.Ref("posts", "default")
+	reg.MustRegister(scenarigo.NewPrototype(userRef, scenarigo.WithAttr("name", "Alice")))
+	reg.MustRegister(scenarigo.NewPrototype(postRef, scenarigo.WithAttr("title", "Hello")))
+
+	refs := reg.Refs()
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 refs, got %d", len(refs))
+	}
+
+	found := map[scenarigo.PrototypeRef]bool{}
+	for _, r := range refs {
+		found[r] = true
+	}
+	if !found[userRef] || !found[postRef] {
+		t.Fatalf("expected both refs, got %v", refs)
+	}
+}
+
 func TestDynamicValuePanicRecovery(t *testing.T) {
 	reg := newTestRegistry(t)
 	ref := scenarigo.Ref("users", "default")
