@@ -28,7 +28,7 @@ func TestBlogWithPost(t *testing.T) {
 
 	scenarigotest.AssertCreated(t, results, blog.Ref())
 	scenarigotest.AssertCreated(t, results, post.Ref())
-	scenarigotest.AssertAttr(t, results, post.Ref(), "blog_id", results[blog.Ref()]["id"])
+	scenarigotest.AssertAttr(t, results, post.Ref(), "blog_id", results.MustAttr(blog.Ref(), "id"))
 }
 
 func TestThreeLevelDeps(t *testing.T) {

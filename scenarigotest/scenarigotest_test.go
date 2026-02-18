@@ -21,26 +21,26 @@ func TestNewMemoryRegistryCreatesWorkingRegistry(t *testing.T) {
 
 	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
 	results := scenarigotest.Run(t, context.Background(), reg, alice)
-	if results[alice.Ref()]["name"] != "Alice" {
-		t.Fatalf("expected Alice, got %v", results[alice.Ref()]["name"])
+	if results.MustAttr(alice.Ref(), "name") != "Alice" {
+		t.Fatalf("expected Alice, got %v", results.MustAttr(alice.Ref(), "name"))
 	}
 }
 
 func TestAssertCreated(t *testing.T) {
 	ref := scenarigo.Ref("users", "default")
-	results := scenarigo.Results{ref: {"id": "123"}}
+	results := scenarigo.Results{ref: scenarigo.Attrs{"id": "123"}}
 	scenarigotest.AssertCreated(t, results, ref)
 }
 
 func TestAssertAttr(t *testing.T) {
 	ref := scenarigo.Ref("users", "default")
-	results := scenarigo.Results{ref: {"name": "Alice"}}
+	results := scenarigo.Results{ref: scenarigo.Attrs{"name": "Alice"}}
 	scenarigotest.AssertAttr(t, results, ref, "name", "Alice")
 }
 
 func TestAssertAttrNotEmpty(t *testing.T) {
 	ref := scenarigo.Ref("users", "default")
-	results := scenarigo.Results{ref: {"id": "abc-123"}}
+	results := scenarigo.Results{ref: scenarigo.Attrs{"id": "abc-123"}}
 	scenarigotest.AssertAttrNotEmpty(t, results, ref, "id")
 }
 

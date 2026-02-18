@@ -43,8 +43,8 @@ func TestLoadWithDepRefs(t *testing.T) {
 	scenarigotest.AssertCreated(t, results, userRef)
 	scenarigotest.AssertCreated(t, results, blogRef)
 
-	if results[blogRef]["owner_id"] != results[userRef]["id"] {
-		t.Fatalf("expected blog.owner_id=%v, got %v", results[userRef]["id"], results[blogRef]["owner_id"])
+	if results.MustAttr(blogRef, "owner_id") != results.MustAttr(userRef, "id") {
+		t.Fatalf("expected blog.owner_id=%v, got %v", results.MustAttr(userRef, "id"), results.MustAttr(blogRef, "owner_id"))
 	}
 }
 
@@ -66,8 +66,8 @@ func TestLoadWithDynamic(t *testing.T) {
 	r1 := scenarigotest.Run(t, context.Background(), reg, inst)
 	r2 := scenarigotest.Run(t, context.Background(), reg, inst)
 
-	e1 := r1[ref]["email"].(string)
-	e2 := r2[ref]["email"].(string)
+	e1 := r1.MustAttr(ref, "email").(string)
+	e2 := r2.MustAttr(ref, "email").(string)
 	if e1 == e2 {
 		t.Fatalf("expected different emails, both got %s", e1)
 	}
@@ -106,7 +106,7 @@ func TestAddCreateFunc(t *testing.T) {
 	fix.AddDynamic(ref, "tag", func(vc scenarigo.ValueContext) any {
 		return "computed"
 	})
-	fix.AddCreateFunc("users", func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+	fix.AddCreateFunc("users", func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
 		attrs["id"] = "custom-id"
 		return attrs, nil
 	})
@@ -116,8 +116,8 @@ func TestAddCreateFunc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if results[ref]["id"] != "custom-id" {
-		t.Fatalf("expected custom-id, got %v", results[ref]["id"])
+	if results.MustAttr(ref, "id") != "custom-id" {
+		t.Fatalf("expected custom-id, got %v", results.MustAttr(ref, "id"))
 	}
 }
 
@@ -269,7 +269,7 @@ func TestFullExample(t *testing.T) {
 	scenarigotest.AssertCreated(t, results, blogRef)
 	scenarigotest.AssertCreated(t, results, postRef)
 
-	if results[blogRef]["owner_id"] != results[userRef]["id"] {
+	if results.MustAttr(blogRef, "owner_id") != results.MustAttr(userRef, "id") {
 		t.Fatal("blog.owner_id should reference user.id")
 	}
 }

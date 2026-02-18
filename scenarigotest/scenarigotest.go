@@ -58,13 +58,14 @@ func AssertCreated(t testing.TB, results scenarigo.Results, ref scenarigo.Protot
 }
 
 // AssertAttr fails the test if the attribute value does not match expected.
+// Supports both map-based and struct-based records via ResolveField.
 func AssertAttr(t testing.TB, results scenarigo.Results, ref scenarigo.PrototypeRef, attr string, expected any) {
 	t.Helper()
 	record, ok := results[ref]
 	if !ok {
 		t.Fatalf("expected %s in results", ref)
 	}
-	got, ok := record[attr]
+	got, ok := scenarigo.ResolveField(record, attr)
 	if !ok {
 		t.Fatalf("expected attr %q on %s", attr, ref)
 	}
@@ -74,13 +75,14 @@ func AssertAttr(t testing.TB, results scenarigo.Results, ref scenarigo.Prototype
 }
 
 // AssertAttrNotEmpty fails the test if the attribute is missing or is a zero value.
+// Supports both map-based and struct-based records via ResolveField.
 func AssertAttrNotEmpty(t testing.TB, results scenarigo.Results, ref scenarigo.PrototypeRef, attr string) {
 	t.Helper()
 	record, ok := results[ref]
 	if !ok {
 		t.Fatalf("expected %s in results", ref)
 	}
-	got, ok := record[attr]
+	got, ok := scenarigo.ResolveField(record, attr)
 	if !ok {
 		t.Fatalf("expected attr %q on %s", attr, ref)
 	}

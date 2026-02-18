@@ -79,6 +79,15 @@ func (r *Registry) registerType(t *Type, fn CreateFunc) {
 	}
 }
 
+// Instances returns a copy of the registry's instance map, keyed by ref.String().
+func (r *Registry) Instances() map[string]*Instance {
+	out := make(map[string]*Instance, len(r.instances))
+	for ref, inst := range r.instances {
+		out[ref.String()] = inst
+	}
+	return out
+}
+
 // Refs returns all registered prototype references.
 func (r *Registry) Refs() []PrototypeRef {
 	refs := make([]PrototypeRef, 0, len(r.instances))
@@ -89,14 +98,35 @@ func (r *Registry) Refs() []PrototypeRef {
 }
 
 // Results maps prototype references to their created records.
-type Results map[PrototypeRef]map[string]any
+// Record values may be map[string]any, structs, or pointers to structs.
+type Results map[PrototypeRef]Record
 
 // Get returns the result for the given instance, or nil if not found.
-func (res Results) Get(inst *Instance) map[string]any {
+func (res Results) Get(inst *Instance) Record {
 	if inst == nil {
 		return nil
 	}
 	return res[inst.ref]
+}
+
+// Attr resolves a single field from the record at the given ref.
+// Returns the field value and true, or nil and false if not found.
+func (res Results) Attr(ref PrototypeRef, field string) (any, bool) {
+	record, ok := res[ref]
+	if !ok {
+		return nil, false
+	}
+	return ResolveField(record, field)
+}
+
+// MustAttr resolves a single field from the record at the given ref.
+// Panics if the ref or field is not found.
+func (res Results) MustAttr(ref PrototypeRef, field string) any {
+	v, ok := res.Attr(ref, field)
+	if !ok {
+		panic("scenarigo: " + ref.String() + " has no field " + field)
+	}
+	return v
 }
 
 // Run creates records for the given runnables and all their transitive
@@ -130,7 +160,7 @@ func (r *Registry) Run(ctx context.Context, entries ...Runnable) (Results, error
 
 // MemoryCreateFunc is a CreateFunc that returns attrs with a generated UUID id
 // and timestamps, suitable for unit tests without a database.
-func MemoryCreateFunc(_ context.Context, _ string, attrs Attrs) (Attrs, error) {
+func MemoryCreateFunc(_ context.Context, _ string, attrs Attrs) (Record, error) {
 	record := make(Attrs, len(attrs)+3)
 	for k, v := range attrs {
 		record[k] = v
@@ -189,16 +219,16 @@ func (r *Registry) RegisterCreateFunc(typeName string, fn CreateFunc) {
 // instanceRefs implements a thread-safe results map used during execution.
 type instanceRefs struct {
 	mu sync.RWMutex
-	m  map[PrototypeRef]map[string]any
+	m  map[PrototypeRef]Record
 }
 
-func (ir *instanceRefs) set(ref PrototypeRef, record map[string]any) {
+func (ir *instanceRefs) set(ref PrototypeRef, record Record) {
 	ir.mu.Lock()
 	ir.m[ref] = record
 	ir.mu.Unlock()
 }
 
-func (ir *instanceRefs) get(ref PrototypeRef) (map[string]any, bool) {
+func (ir *instanceRefs) get(ref PrototypeRef) (Record, bool) {
 	ir.mu.RLock()
 	r, ok := ir.m[ref]
 	ir.mu.RUnlock()

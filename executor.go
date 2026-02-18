@@ -155,23 +155,22 @@ func (e *executor) executeLayer(ctx context.Context, layer []PrototypeRef, resul
 	return layerResults, nil
 }
 
-func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Results) (map[string]any, error) {
+func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Results) (Record, error) {
 	inst := e.registry.instances[ref]
 
 	// Start with static attrs, resolving depMarkers
 	attrs := make(Attrs, len(inst.attrs))
 	for k, v := range inst.attrs {
 		if dm, ok := v.(depMarker); ok {
-			// Resolve dependency
+			// Resolve dependency using reflection-aware helper
 			depResult, found := results[dm.instance.ref]
 			if !found {
 				return nil, fmt.Errorf("%w: %s not found in results (needed by %s attr %q)",
 					ErrDepResolution, dm.instance.ref, ref, k)
 			}
-			resolved, fieldFound := depResult[dm.field]
-			if !fieldFound {
-				return nil, fmt.Errorf("%w: %s has no %q field (needed by %s attr %q)",
-					ErrDepResolution, dm.instance.ref, dm.field, ref, k)
+			resolved, err := resolveDepField(depResult, dm.instance.ref, dm.field, k, ref)
+			if err != nil {
+				return nil, err
 			}
 			attrs[k] = resolved
 		} else {

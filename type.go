@@ -2,9 +2,21 @@ package scenarigo
 
 import "context"
 
+// Record is the value returned by CreateFunc. It can be a map[string]any (Attrs),
+// a struct, or a pointer to a struct. Dependency resolution uses reflection to
+// extract field values from struct records.
+type Record = any
+
+// IDProvider is an optional interface that struct records can implement to
+// provide their ID without relying on reflection. When present, Dep(instance)
+// resolution tries this before falling back to struct field lookup.
+type IDProvider interface {
+	GetID() string
+}
+
 // CreateFunc is a function that creates a record from attributes.
 // Consumers own the SQL — this replaces the Store interface.
-type CreateFunc func(ctx context.Context, typeName string, attrs Attrs) (Attrs, error)
+type CreateFunc func(ctx context.Context, typeName string, attrs Attrs) (Record, error)
 
 // InstanceOption configures an Instance during definition.
 type InstanceOption func(*Instance)

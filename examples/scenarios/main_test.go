@@ -52,7 +52,7 @@ func TestDepsWithOverrides(t *testing.T) {
 
 	scenarigotest.AssertAttr(t, results, defaultUser.Ref(), "role", "admin")
 	scenarigotest.AssertAttr(t, results, defaultPost.Ref(), "title", "Published Post")
-	scenarigotest.AssertAttr(t, results, defaultBlog.Ref(), "owner_id", results[defaultUser.Ref()]["id"])
+	scenarigotest.AssertAttr(t, results, defaultBlog.Ref(), "owner_id", results.MustAttr(defaultUser.Ref(), "id"))
 }
 
 func TestCustomCreateFunc(t *testing.T) {
@@ -63,7 +63,7 @@ func TestCustomCreateFunc(t *testing.T) {
 	})
 
 	reg := scenarigo.NewRegistry(
-		customUserType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+		customUserType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
 			attrs["id"] = "api-generated-id"
 			return attrs, nil
 		}),
@@ -90,8 +90,8 @@ func TestDynamicEmail(t *testing.T) {
 	r1 := scenarigotest.Run(t, context.Background(), reg, dynUser)
 	r2 := scenarigotest.Run(t, context.Background(), reg, dynUser)
 
-	e1 := r1[dynUser.Ref()]["email"].(string)
-	e2 := r2[dynUser.Ref()]["email"].(string)
+	e1 := r1.MustAttr(dynUser.Ref(), "email").(string)
+	e2 := r2.MustAttr(dynUser.Ref(), "email").(string)
 	if e1 == e2 {
 		t.Fatalf("expected different emails, both got %s", e1)
 	}

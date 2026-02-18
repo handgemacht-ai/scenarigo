@@ -39,8 +39,8 @@ func TestDependencyResolution(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t, blogType.WithMemory(), postType.WithMemory())
 	results := scenarigotest.Run(t, context.Background(), reg, post)
 
-	if results[post.Ref()]["blog_id"] != results[blog.Ref()]["id"] {
-		t.Fatalf("expected post.blog_id=%v, got %v", results[blog.Ref()]["id"], results[post.Ref()]["blog_id"])
+	if results.MustAttr(post.Ref(), "blog_id") != results.MustAttr(blog.Ref(), "id") {
+		t.Fatalf("expected post.blog_id=%v, got %v", results.MustAttr(blog.Ref(), "id"), results.MustAttr(post.Ref(), "blog_id"))
 	}
 }
 
@@ -61,10 +61,10 @@ func TestTransitiveDepExpansion(t *testing.T) {
 	if len(results) != 3 {
 		t.Fatalf("expected 3 results (transitive), got %d", len(results))
 	}
-	if results[c.Ref()]["b_id"] != results[b.Ref()]["id"] {
+	if results.MustAttr(c.Ref(), "b_id") != results.MustAttr(b.Ref(), "id") {
 		t.Fatal("c.b_id should equal b.id")
 	}
-	if results[b.Ref()]["a_id"] != results[a.Ref()]["id"] {
+	if results.MustAttr(b.Ref(), "a_id") != results.MustAttr(a.Ref(), "id") {
 		t.Fatal("b.a_id should equal a.id")
 	}
 }
@@ -77,8 +77,8 @@ func TestWithOverrides(t *testing.T) {
 	results := scenarigotest.Run(t, context.Background(), reg,
 		alice.With("name", "Bob"),
 	)
-	if results[alice.Ref()]["name"] != "Bob" {
-		t.Fatalf("expected Bob, got %v", results[alice.Ref()]["name"])
+	if results.MustAttr(alice.Ref(), "name") != "Bob" {
+		t.Fatalf("expected Bob, got %v", results.MustAttr(alice.Ref(), "name"))
 	}
 }
 
@@ -183,7 +183,7 @@ func TestEmptyInstance(t *testing.T) {
 
 	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
 	results := scenarigotest.Run(t, context.Background(), reg, empty)
-	id, ok := results[empty.Ref()]["id"].(string)
+	id, ok := results.MustAttr(empty.Ref(), "id").(string)
 	if !ok || id == "" {
 		t.Fatal("expected generated id for empty instance")
 	}
@@ -231,15 +231,16 @@ func TestResultsGet(t *testing.T) {
 	if record == nil {
 		t.Fatal("expected non-nil result from Get")
 	}
-	if record["name"] != "Alice" {
-		t.Fatalf("expected Alice, got %v", record["name"])
+	attrs := scenarigo.ToAttrs(record)
+	if attrs["name"] != "Alice" {
+		t.Fatalf("expected Alice, got %v", attrs["name"])
 	}
 }
 
 func TestWithInstanceCreate(t *testing.T) {
 	userType := scenarigo.NewType("users")
 	special := userType.Define("special", scenarigo.Attrs{"name": "Special"},
-		scenarigo.WithInstanceCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Attrs, error) {
+		scenarigo.WithInstanceCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
 			attrs["id"] = "custom-id"
 			return attrs, nil
 		}),
@@ -247,8 +248,8 @@ func TestWithInstanceCreate(t *testing.T) {
 
 	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
 	results := scenarigotest.Run(t, context.Background(), reg, special)
-	if results[special.Ref()]["id"] != "custom-id" {
-		t.Fatalf("expected custom-id, got %v", results[special.Ref()]["id"])
+	if results.MustAttr(special.Ref(), "id") != "custom-id" {
+		t.Fatalf("expected custom-id, got %v", results.MustAttr(special.Ref(), "id"))
 	}
 }
 
@@ -264,8 +265,8 @@ func TestDepField(t *testing.T) {
 	reg := scenarigotest.NewMemoryRegistry(t, orgType.WithMemory(), userType.WithMemory())
 	results := scenarigotest.Run(t, context.Background(), reg, user)
 
-	if results[user.Ref()]["org_name"] != "Acme" {
-		t.Fatalf("expected Acme, got %v", results[user.Ref()]["org_name"])
+	if results.MustAttr(user.Ref(), "org_name") != "Acme" {
+		t.Fatalf("expected Acme, got %v", results.MustAttr(user.Ref(), "org_name"))
 	}
 }
 
@@ -292,5 +293,225 @@ func TestTxFunc(t *testing.T) {
 	}
 	if !txStarted || !txCommitted {
 		t.Fatal("expected transaction to start and commit")
+	}
+}
+
+// --- Struct record tests ---
+
+type testUser struct {
+	ID        string `json:"id"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+	Email     string `json:"email"`
+}
+
+func (u *testUser) GetID() string { return u.ID }
+
+func TestStructRecordDepResolution(t *testing.T) {
+	orgType := scenarigo.NewType("orgs")
+	userType := scenarigo.NewType("users")
+
+	org := orgType.Define("default", scenarigo.Attrs{"name": "Acme"})
+	user := userType.Define("alice", scenarigo.Attrs{
+		"org_id": scenarigo.Dep(org),
+	})
+
+	reg := scenarigo.NewRegistry(
+		orgType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+			return &testUser{ID: "org-123", FirstName: "Acme"}, nil
+		}),
+		userType.WithMemory(),
+	)
+
+	results, err := reg.Run(context.Background(), user)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results.MustAttr(user.Ref(), "org_id") != "org-123" {
+		t.Fatalf("expected org-123, got %v", results.MustAttr(user.Ref(), "org_id"))
+	}
+}
+
+func TestStructRecordIDProviderFallback(t *testing.T) {
+	orgType := scenarigo.NewType("orgs")
+	userType := scenarigo.NewType("users")
+
+	org := orgType.Define("default", scenarigo.Attrs{"name": "Acme"})
+	user := userType.Define("alice", scenarigo.Attrs{
+		"org_id": scenarigo.Dep(org),
+	})
+
+	reg := scenarigo.NewRegistry(
+		orgType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+			return &testUser{ID: "idp-456"}, nil
+		}),
+		userType.WithMemory(),
+	)
+
+	results, err := reg.Run(context.Background(), user)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results.MustAttr(user.Ref(), "org_id") != "idp-456" {
+		t.Fatalf("expected idp-456, got %v", results.MustAttr(user.Ref(), "org_id"))
+	}
+}
+
+func TestStructRecordDepFieldResolution(t *testing.T) {
+	orgType := scenarigo.NewType("orgs")
+	userType := scenarigo.NewType("users")
+
+	org := orgType.Define("default", scenarigo.Attrs{"name": "Acme"})
+	user := userType.Define("alice", scenarigo.Attrs{
+		"org_email": scenarigo.DepField(org, "email"),
+	})
+
+	reg := scenarigo.NewRegistry(
+		orgType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+			return &testUser{ID: "org-1", Email: "acme@test.com"}, nil
+		}),
+		userType.WithMemory(),
+	)
+
+	results, err := reg.Run(context.Background(), user)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if results.MustAttr(user.Ref(), "org_email") != "acme@test.com" {
+		t.Fatalf("expected acme@test.com, got %v", results.MustAttr(user.Ref(), "org_email"))
+	}
+}
+
+func TestToAttrsMap(t *testing.T) {
+	input := scenarigo.Attrs{"name": "Alice", "age": 30}
+	result := scenarigo.ToAttrs(input)
+	if result["name"] != "Alice" || result["age"] != 30 {
+		t.Fatalf("unexpected: %v", result)
+	}
+	// Verify shallow copy
+	input["name"] = "Bob"
+	if result["name"] != "Alice" {
+		t.Fatal("expected shallow copy")
+	}
+}
+
+func TestToAttrsStruct(t *testing.T) {
+	u := &testUser{ID: "123", FirstName: "Alice", LastName: "Smith", Email: "alice@test.com"}
+	result := scenarigo.ToAttrs(u)
+	if result["id"] != "123" {
+		t.Fatalf("expected id=123, got %v", result["id"])
+	}
+	if result["first_name"] != "Alice" {
+		t.Fatalf("expected first_name=Alice, got %v", result["first_name"])
+	}
+	if result["email"] != "alice@test.com" {
+		t.Fatalf("expected email=alice@test.com, got %v", result["email"])
+	}
+}
+
+func TestToAttrsNil(t *testing.T) {
+	result := scenarigo.ToAttrs(nil)
+	if result != nil {
+		t.Fatalf("expected nil, got %v", result)
+	}
+}
+
+type testNoTags struct {
+	UserID    string
+	FullName  string
+	IsActive  bool
+	internal  string //nolint:unused
+}
+
+func TestToAttrsSnakeCaseFallback(t *testing.T) {
+	s := testNoTags{UserID: "abc", FullName: "Alice", IsActive: true}
+	result := scenarigo.ToAttrs(s)
+	if result["user_id"] != "abc" {
+		t.Fatalf("expected user_id=abc, got %v", result["user_id"])
+	}
+	if result["full_name"] != "Alice" {
+		t.Fatalf("expected full_name=Alice, got %v", result["full_name"])
+	}
+	if result["is_active"] != true {
+		t.Fatalf("expected is_active=true, got %v", result["is_active"])
+	}
+	// internal field should not be exported
+	if _, ok := result["internal"]; ok {
+		t.Fatal("unexported field should not appear")
+	}
+}
+
+func TestNilRecordDepResolutionError(t *testing.T) {
+	orgType := scenarigo.NewType("orgs")
+	userType := scenarigo.NewType("users")
+
+	org := orgType.Define("default", scenarigo.Attrs{"name": "Acme"})
+	user := userType.Define("alice", scenarigo.Attrs{
+		"org_id": scenarigo.Dep(org),
+	})
+
+	reg := scenarigo.NewRegistry(
+		orgType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+			return nil, nil
+		}),
+		userType.WithMemory(),
+	)
+
+	_, err := reg.Run(context.Background(), user)
+	if err == nil {
+		t.Fatal("expected error for nil record dep resolution")
+	}
+	if !errors.Is(err, scenarigo.ErrDepResolution) {
+		t.Fatalf("expected ErrDepResolution, got %v", err)
+	}
+}
+
+func TestRegistryInstances(t *testing.T) {
+	userType := scenarigo.NewType("users")
+	alice := userType.Define("alice", scenarigo.Attrs{"name": "Alice"})
+	bob := userType.Define("bob", scenarigo.Attrs{"name": "Bob"})
+
+	reg := scenarigotest.NewMemoryRegistry(t, userType.WithMemory())
+	instances := reg.Instances()
+
+	if len(instances) != 2 {
+		t.Fatalf("expected 2 instances, got %d", len(instances))
+	}
+	if instances["users:alice"] != alice {
+		t.Fatal("expected alice instance")
+	}
+	if instances["users:bob"] != bob {
+		t.Fatal("expected bob instance")
+	}
+}
+
+func TestPointerAndNonPointerStructRecord(t *testing.T) {
+	type orgStruct struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+
+	orgType := scenarigo.NewType("orgs")
+	userType := scenarigo.NewType("users")
+
+	org := orgType.Define("default", scenarigo.Attrs{"name": "Acme"})
+	user := userType.Define("alice", scenarigo.Attrs{
+		"org_id": scenarigo.Dep(org),
+	})
+
+	// Non-pointer struct record
+	reg := scenarigo.NewRegistry(
+		orgType.WithCreate(func(ctx context.Context, typeName string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+			return orgStruct{ID: "non-ptr-id", Name: "Acme"}, nil
+		}),
+		userType.WithMemory(),
+	)
+
+	results, err := reg.Run(context.Background(), user)
+	if err != nil {
+		t.Fatalf("non-pointer struct: unexpected error: %v", err)
+	}
+	if results.MustAttr(user.Ref(), "org_id") != "non-ptr-id" {
+		t.Fatalf("expected non-ptr-id, got %v", results.MustAttr(user.Ref(), "org_id"))
 	}
 }
