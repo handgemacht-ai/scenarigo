@@ -485,6 +485,89 @@ func TestRegistryInstances(t *testing.T) {
 	}
 }
 
+func TestAttrsTo(t *testing.T) {
+	attrs := scenarigo.Attrs{
+		"id":         "123",
+		"first_name": "Alice",
+		"last_name":  "Smith",
+		"email":      "alice@test.com",
+	}
+
+	result, err := scenarigo.AttrsTo[testUser](attrs)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.ID != "123" {
+		t.Fatalf("expected id=123, got %v", result.ID)
+	}
+	if result.FirstName != "Alice" {
+		t.Fatalf("expected first_name=Alice, got %v", result.FirstName)
+	}
+	if result.Email != "alice@test.com" {
+		t.Fatalf("expected email=alice@test.com, got %v", result.Email)
+	}
+}
+
+func TestAttrsToInvalidJSON(t *testing.T) {
+	// A channel value cannot be JSON-marshaled
+	attrs := scenarigo.Attrs{"bad": make(chan int)}
+	_, err := scenarigo.AttrsTo[testUser](attrs)
+	if err == nil {
+		t.Fatal("expected error for unmarshalable attrs")
+	}
+}
+
+func TestTypedCreate(t *testing.T) {
+	type createInput struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	type createOutput struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+
+	createFn := func(ctx context.Context, in *createInput) (*createOutput, error) {
+		return &createOutput{
+			ID:    "generated-id",
+			Name:  in.Name,
+			Email: in.Email,
+		}, nil
+	}
+
+	itemType := scenarigo.NewType("items")
+	item := itemType.Define("default", scenarigo.Attrs{
+		"name":  "Test Item",
+		"email": "test@example.com",
+	})
+
+	reg := scenarigo.NewRegistry(
+		itemType.WithCreate(scenarigo.TypedCreate[createInput, createOutput](createFn)),
+	)
+
+	results, err := reg.Run(context.Background(), item)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	record := results.Get(item)
+	if record == nil {
+		t.Fatal("expected non-nil result")
+	}
+
+	out, ok := record.(*createOutput)
+	if !ok {
+		t.Fatalf("expected *createOutput, got %T", record)
+	}
+	if out.ID != "generated-id" {
+		t.Fatalf("expected generated-id, got %v", out.ID)
+	}
+	if out.Name != "Test Item" {
+		t.Fatalf("expected Test Item, got %v", out.Name)
+	}
+}
+
 func TestPointerAndNonPointerStructRecord(t *testing.T) {
 	type orgStruct struct {
 		ID   string `json:"id"`

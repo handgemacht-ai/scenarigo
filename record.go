@@ -1,11 +1,39 @@
 package scenarigo
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"unicode"
 )
+
+// AttrsTo converts an Attrs map to a typed struct pointer.
+// It JSON-marshals the attrs and then unmarshals into *T.
+func AttrsTo[T any](attrs Attrs) (*T, error) {
+	b, err := json.Marshal(attrs)
+	if err != nil {
+		return nil, fmt.Errorf("scenarigo: marshal attrs: %w", err)
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("scenarigo: unmarshal attrs into %T: %w", out, err)
+	}
+	return &out, nil
+}
+
+// TypedCreate wraps a typed service method into a scenarigo CreateFunc.
+// In is the input struct (populated from attrs via AttrsTo), Out is the return type.
+func TypedCreate[In, Out any](fn func(context.Context, *In) (*Out, error)) CreateFunc {
+	return func(ctx context.Context, typeName string, attrs Attrs) (Record, error) {
+		in, err := AttrsTo[In](attrs)
+		if err != nil {
+			return nil, err
+		}
+		return fn(ctx, in)
+	}
+}
 
 // ToAttrs converts a Record to an Attrs map.
 //   - map[string]any / Attrs: returned as a shallow copy.
