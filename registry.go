@@ -23,14 +23,16 @@ type Registry struct {
 	seqs             *Sequences
 	logger           Logger
 	txFunc           TxFunc
+	layerExecMode    LayerExecutionMode
 }
 
 // NewRegistry creates a new Registry with the given options.
 func NewRegistry(opts ...RegistryOption) *Registry {
 	r := &Registry{
-		instances:   make(map[PrototypeRef]*Instance),
-		createFuncs: make(map[string]CreateFunc),
-		seqs:        NewSequences(),
+		instances:     make(map[PrototypeRef]*Instance),
+		createFuncs:   make(map[string]CreateFunc),
+		seqs:          NewSequences(),
+		layerExecMode: LayerExecutionSerial,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -57,6 +59,21 @@ func WithSequences(s *Sequences) RegistryOption {
 func WithTx(fn TxFunc) RegistryOption {
 	return func(r *Registry) {
 		r.txFunc = fn
+	}
+}
+
+// WithLayerExecutionMode sets how independent refs within a topological layer
+// are executed. The default is LayerExecutionSerial, which is safe for use
+// with a single transaction. Set to LayerExecutionParallel for concurrent
+// execution within layers. Unknown or empty values fall back to serial.
+func WithLayerExecutionMode(mode LayerExecutionMode) RegistryOption {
+	return func(r *Registry) {
+		switch mode {
+		case LayerExecutionParallel:
+			r.layerExecMode = LayerExecutionParallel
+		default:
+			r.layerExecMode = LayerExecutionSerial
+		}
 	}
 }
 
@@ -149,10 +166,11 @@ func (r *Registry) Run(ctx context.Context, entries ...Runnable) (Results, error
 	}
 
 	e := &executor{
-		registry:  r,
-		logger:    r.logger,
-		seqs:      seqs,
-		overrides: overrides,
+		registry:      r,
+		logger:        r.logger,
+		seqs:          seqs,
+		overrides:     overrides,
+		layerExecMode: r.layerExecMode,
 	}
 
 	return e.run(ctx, refs)

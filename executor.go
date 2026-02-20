@@ -11,10 +11,11 @@ import (
 
 // executor is the unexported engine that orchestrates instance creation.
 type executor struct {
-	registry  *Registry
-	logger    Logger
-	seqs      *Sequences
-	overrides map[PrototypeRef]Attrs
+	registry      *Registry
+	logger        Logger
+	seqs          *Sequences
+	overrides     map[PrototypeRef]Attrs
+	layerExecMode LayerExecutionMode
 }
 
 func (e *executor) run(ctx context.Context, refs []PrototypeRef) (Results, error) {
@@ -126,15 +127,32 @@ func (e *executor) collectTransitiveDeps(refs []PrototypeRef) ([]PrototypeRef, e
 }
 
 func (e *executor) executeLayer(ctx context.Context, layer []PrototypeRef, results Results) (Results, error) {
-	if len(layer) == 1 {
-		record, err := e.createOne(ctx, layer[0], results)
+	if e.layerExecMode == LayerExecutionParallel {
+		return e.executeLayerParallel(ctx, layer, results)
+	}
+	return e.executeLayerSerial(ctx, layer, results)
+}
+
+func (e *executor) executeLayerSerial(ctx context.Context, layer []PrototypeRef, results Results) (Results, error) {
+	layerResults := make(Results, len(layer))
+	for _, ref := range layer {
+		record, err := func() (retRecord Record, retErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					retErr = fmt.Errorf("panic in dynamic value for %s: %v", ref, r)
+				}
+			}()
+			return e.createOne(ctx, ref, results)
+		}()
 		if err != nil {
 			return nil, err
 		}
-		return Results{layer[0]: record}, nil
+		layerResults[ref] = record
 	}
+	return layerResults, nil
+}
 
-	// Parallel execution within layer
+func (e *executor) executeLayerParallel(ctx context.Context, layer []PrototypeRef, results Results) (Results, error) {
 	var mu sync.Mutex
 	layerResults := make(Results)
 	g, gctx := errgroup.WithContext(ctx)

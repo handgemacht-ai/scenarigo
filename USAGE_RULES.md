@@ -79,6 +79,22 @@ var Math = CourseType.Define("math", scenarigo.Attrs{
 
 `Dep(instance)` resolves to the dependency's `"id"` field. `DepField(instance, "field")` resolves a specific field. The executor automatically adds DAG edges and resolves values after creation.
 
+### Dependency Overrides at Run Time
+
+`Dep()` markers work inside `.With()` overrides, allowing you to swap dependencies per run:
+
+```go
+results, err := reg.Run(ctx,
+    user.Alice,
+    org.Acme,
+    org.Beta,
+    // Override the org dependency for Bob at run time
+    user.Bob.With("org_id", scenarigo.Dep(org.Beta)),
+)
+```
+
+The overridden dependency is resolved exactly like a static `Dep()` — the DAG is rebuilt from effective attrs (base merged with overrides), so the new dependency is automatically included and ordered correctly.
+
 ## CreateFunc
 
 Consumers own the SQL. CreateFunc is registered per-type:
@@ -102,10 +118,33 @@ var Admin = UserType.Define("admin", scenarigo.Attrs{...},
 )
 ```
 
+## Execution Mode
+
+By default, independent refs within a topological layer are executed **serially**. This is safe for single-transaction use (e.g., all creates wrapped in one `pgx.Tx`).
+
+Opt into parallel execution when the store supports concurrent access:
+
+```go
+reg := scenarigo.NewRegistry(
+    scenarigo.WithLayerExecutionMode(scenarigo.LayerExecutionParallel),
+    user.UserType.WithCreate(user.Create(pool)),
+)
+```
+
+| Mode | Constant | Behavior |
+|---|---|---|
+| Serial (default) | `LayerExecutionSerial` | Refs in a layer created one-by-one |
+| Parallel | `LayerExecutionParallel` | Refs in a layer created concurrently via errgroup |
+
+Unknown or empty mode values fall back to serial.
+
 ## Transaction Support
+
+Combine `WithTx` with the default serial execution mode for safe single-transaction runs:
 
 ```go
 scenarigo.NewRegistry(
+    // Serial is the default — safe with a single pgx.Tx
     scenarigo.WithTx(func(ctx context.Context, fn func(context.Context) error) error {
         tx, err := pool.Begin(ctx)
         if err != nil { return err }
@@ -249,6 +288,7 @@ Build: `go build -tags scenario` for dev server, plain `go build` for production
 | `NewRegistry(opts...)` | Create registry |
 | `WithLogger(l)` | RegistryOption: set logger |
 | `WithTx(fn)` | RegistryOption: transaction wrapper |
+| `WithLayerExecutionMode(mode)` | RegistryOption: serial (default) or parallel layer execution |
 | `WithDefaultCreate(fn)` | RegistryOption: fallback CreateFunc |
 | `Registry.Run(ctx, entries...)` | Run runnables, return Results |
 | `Results.Get(instance)` | Lookup result by instance |
@@ -258,9 +298,9 @@ Build: `go build -tags scenario` for dev server, plain `go build` for production
 
 1. Types group instances. CreateFunc is per-type (not per-instance, unless WithInstanceCreate is used).
 2. `Dep(instance)` in attrs auto-adds DAG edges and resolves to the dep's "id" after creation.
-3. `Instance.With("key", value)` creates an Entry with overrides — overrides win over everything.
+3. `Instance.With("key", value)` creates an Entry with overrides — overrides win over everything. `Dep()` markers work inside `.With()` for swapping dependencies at run time.
 4. Requesting an instance auto-includes all transitive deps. Only pass leaf instances.
-5. Independent instances in the same DAG layer execute in parallel.
+5. Independent instances in the same DAG layer execute serially by default. Use `WithLayerExecutionMode(LayerExecutionParallel)` for concurrent execution.
 6. Use `//go:build scenario` for fixture files excluded from production.
 7. Dynamic values use `$dynamic` placeholder in fixturegen JSON, or `SetDynamics` in Go API.
 8. `ValueContext` fields: `Ref`, `Attr`, `SeqIndex` (int64, monotonic counter), `Results` (read-only prior records).

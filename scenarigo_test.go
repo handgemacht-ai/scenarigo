@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/handgemacht-ai/scenarigo"
 	"github.com/handgemacht-ai/scenarigo/scenarigotest"
@@ -628,5 +630,138 @@ func TestPointerAndNonPointerStructRecord(t *testing.T) {
 	}
 	if results.MustAttr(user.Ref(), "org_id") != "non-ptr-id" {
 		t.Fatalf("expected non-ptr-id, got %v", results.MustAttr(user.Ref(), "org_id"))
+	}
+}
+
+func TestSerialExecutionDefault(t *testing.T) {
+	itemType := scenarigo.NewType("items")
+	var runnables []scenarigo.Runnable
+	for i := 0; i < 5; i++ {
+		inst := itemType.Define(fmt.Sprintf("item-%d", i), scenarigo.Attrs{"idx": i})
+		runnables = append(runnables, inst)
+	}
+
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	slowCreate := func(_ context.Context, _ string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+		cur := concurrent.Add(1)
+		for {
+			old := maxConcurrent.Load()
+			if cur <= old || maxConcurrent.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		concurrent.Add(-1)
+		record := make(scenarigo.Attrs, len(attrs)+1)
+		for k, v := range attrs {
+			record[k] = v
+		}
+		record["id"] = fmt.Sprintf("id-%v", attrs["idx"])
+		return record, nil
+	}
+
+	// Default mode (serial) — no WithLayerExecutionMode
+	reg := scenarigotest.NewMemoryRegistry(t,
+		itemType.WithCreate(slowCreate),
+	)
+	results, err := reg.Run(context.Background(), runnables...)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 5 {
+		t.Fatalf("expected 5 results, got %d", len(results))
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("expected max concurrency of 1 (serial), got %d", maxConcurrent.Load())
+	}
+}
+
+func TestParallelExecutionOpt(t *testing.T) {
+	itemType := scenarigo.NewType("items")
+	var runnables []scenarigo.Runnable
+	for i := 0; i < 5; i++ {
+		inst := itemType.Define(fmt.Sprintf("item-%d", i), scenarigo.Attrs{"idx": i})
+		runnables = append(runnables, inst)
+	}
+
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	slowCreate := func(_ context.Context, _ string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+		cur := concurrent.Add(1)
+		for {
+			old := maxConcurrent.Load()
+			if cur <= old || maxConcurrent.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		concurrent.Add(-1)
+		record := make(scenarigo.Attrs, len(attrs)+1)
+		for k, v := range attrs {
+			record[k] = v
+		}
+		record["id"] = fmt.Sprintf("id-%v", attrs["idx"])
+		return record, nil
+	}
+
+	reg := scenarigotest.NewMemoryRegistry(t,
+		itemType.WithCreate(slowCreate),
+		scenarigo.WithLayerExecutionMode(scenarigo.LayerExecutionParallel),
+	)
+	results, err := reg.Run(context.Background(), runnables...)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 5 {
+		t.Fatalf("expected 5 results, got %d", len(results))
+	}
+	if maxConcurrent.Load() < 2 {
+		t.Fatalf("expected concurrent execution (max concurrency >= 2), got %d", maxConcurrent.Load())
+	}
+}
+
+func TestUnknownExecutionModeFallback(t *testing.T) {
+	itemType := scenarigo.NewType("items")
+	a := itemType.Define("a", scenarigo.Attrs{"name": "A"})
+	b := itemType.Define("b", scenarigo.Attrs{"name": "B"})
+
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	slowCreate := func(_ context.Context, _ string, attrs scenarigo.Attrs) (scenarigo.Record, error) {
+		cur := concurrent.Add(1)
+		for {
+			old := maxConcurrent.Load()
+			if cur <= old || maxConcurrent.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		concurrent.Add(-1)
+		record := make(scenarigo.Attrs, len(attrs)+1)
+		for k, v := range attrs {
+			record[k] = v
+		}
+		record["id"] = fmt.Sprintf("id-%v", attrs["name"])
+		return record, nil
+	}
+
+	// Unknown mode should fall back to serial
+	reg := scenarigotest.NewMemoryRegistry(t,
+		itemType.WithCreate(slowCreate),
+		scenarigo.WithLayerExecutionMode("unknown-mode"),
+	)
+	results, err := reg.Run(context.Background(), a, b)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("expected serial execution (max concurrency 1), got %d", maxConcurrent.Load())
 	}
 }
