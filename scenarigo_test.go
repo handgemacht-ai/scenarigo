@@ -568,6 +568,38 @@ func TestTypedCreate(t *testing.T) {
 	}
 }
 
+func TestOverrideDependency(t *testing.T) {
+	parentType := scenarigo.NewType("parents")
+	childType := scenarigo.NewType("children")
+
+	parentA := parentType.Define("a", scenarigo.Attrs{"name": "Parent A"})
+	parentB := parentType.Define("b", scenarigo.Attrs{"name": "Parent B"})
+	child := childType.Define("default", scenarigo.Attrs{
+		"name":      "Child",
+		"parent_id": scenarigo.Dep(parentA),
+	})
+
+	reg := scenarigotest.NewMemoryRegistry(t,
+		parentType.WithMemory(), childType.WithMemory(),
+	)
+	// Override: use parent_b instead of parent_a
+	results := scenarigotest.Run(t, context.Background(), reg,
+		child.With("parent_id", scenarigo.Dep(parentB)),
+	)
+
+	// child.parent_id should resolve to parent_b's id, not parent_a's
+	if results.MustAttr(child.Ref(), "parent_id") != results.MustAttr(parentB.Ref(), "id") {
+		t.Fatalf("expected child.parent_id=%v (parent_b), got %v",
+			results.MustAttr(parentB.Ref(), "id"),
+			results.MustAttr(child.Ref(), "parent_id"))
+	}
+
+	// parent_a should NOT be created (dep was overridden away)
+	if _, ok := results.Attr(parentA.Ref(), "id"); ok {
+		t.Fatal("expected parent_a to NOT be in results since dep was overridden")
+	}
+}
+
 func TestPointerAndNonPointerStructRecord(t *testing.T) {
 	type orgStruct struct {
 		ID   string `json:"id"`

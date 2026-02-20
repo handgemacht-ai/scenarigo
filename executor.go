@@ -70,10 +70,20 @@ func (e *executor) run(ctx context.Context, refs []PrototypeRef) (Results, error
 	return results, nil
 }
 
-// depsOf extracts dependency refs from an instance's attrs (depMarker values).
+// depsOf extracts dependency refs from an instance's effective attrs
+// (base attrs merged with per-run overrides, where overrides win).
 func (e *executor) depsOf(inst *Instance) []PrototypeRef {
+	effective := make(Attrs, len(inst.attrs))
+	for k, v := range inst.attrs {
+		effective[k] = v
+	}
+	if overrides, ok := e.overrides[inst.ref]; ok {
+		for k, v := range overrides {
+			effective[k] = v
+		}
+	}
 	var deps []PrototypeRef
-	for _, v := range inst.attrs {
+	for _, v := range effective {
 		if dm, ok := v.(depMarker); ok {
 			deps = append(deps, dm.instance.ref)
 		}
@@ -158,9 +168,14 @@ func (e *executor) executeLayer(ctx context.Context, layer []PrototypeRef, resul
 func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Results) (Record, error) {
 	inst := e.registry.instances[ref]
 
-	// Start with static attrs, resolving depMarkers
+	// Start with static attrs, resolving depMarkers.
+	// Skip attrs that will be replaced by per-run overrides.
+	refOverrides := e.overrides[ref]
 	attrs := make(Attrs, len(inst.attrs))
 	for k, v := range inst.attrs {
+		if _, overridden := refOverrides[k]; overridden {
+			continue
+		}
 		if dm, ok := v.(depMarker); ok {
 			// Resolve dependency using reflection-aware helper
 			depResult, found := results[dm.instance.ref]
@@ -194,7 +209,20 @@ func (e *executor) createOne(ctx context.Context, ref PrototypeRef, results Resu
 	// Apply per-run overrides (override wins over everything)
 	if overrides, ok := e.overrides[ref]; ok {
 		for k, v := range overrides {
-			attrs[k] = v
+			if dm, ok := v.(depMarker); ok {
+				depResult, found := results[dm.instance.ref]
+				if !found {
+					return nil, fmt.Errorf("%w: %s not found in results (needed by %s override attr %q)",
+						ErrDepResolution, dm.instance.ref, ref, k)
+				}
+				resolved, err := resolveDepField(depResult, dm.instance.ref, dm.field, k, ref)
+				if err != nil {
+					return nil, err
+				}
+				attrs[k] = resolved
+			} else {
+				attrs[k] = v
+			}
 		}
 	}
 
