@@ -40,6 +40,10 @@ make vet        # go vet ./...
 make examples   # go test ./examples/...
 ```
 
+## Documentation
+
+- **USAGE_RULES.md**: Public API reference and usage examples. **Keep in sync** when adding or changing public API surface (new functions, options, behavior changes).
+
 ## Issue Tracker
 
 Uses `bd` (beads) for issue tracking. Run `bd ready` to find work.
